@@ -1,0 +1,14 @@
+.idea/
+__pycache__/
+dist/
+build/
+vecdb.egg-info/
+logs/
+data/
+examples/
+tests/
+/docs
+bench/
+/scripts
+/.cursor/
+chroma-data/

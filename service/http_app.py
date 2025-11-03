@@ -5,9 +5,21 @@ import time
 import uuid
 from typing import Any, Dict, List
 
-from fastapi import FastAPI
+from fastapi import FastAPI, Request
+from fastapi.responses import JSONResponse
 
 from vecdb import create_client, load_config_from_file, SearchQuery, VectorRecord, __version__
+from vecdb.errors import (
+    VectorDBError,
+    ConfigError,
+    ConnectionError,
+    TimeoutError,
+    DimensionMismatchError,
+    DuplicateIdError,
+    NotFoundError,
+    RateLimitError,
+    RetryExhaustedError,
+)
 
 from .schemas import (
     InitializeRequest,
@@ -48,6 +60,52 @@ def _startup() -> None:
     client.create_or_open_index()
 
 
+_ERROR_CODE_MAP = {
+    DimensionMismatchError: 10001,
+    ConfigError: 10002,
+    NotFoundError: 10003,
+    ConnectionError: 20001,
+    TimeoutError: 20002,
+    RateLimitError: 30001,
+    RetryExhaustedError: 30002,
+    DuplicateIdError: 10004,  # 额外覆盖一个常见的客户端错误
+}
+
+
+@app.exception_handler(VectorDBError)
+def _handle_vecdb_error(request: Request, exc: VectorDBError) -> JSONResponse:  # type: ignore[valid-type]
+    code = _ERROR_CODE_MAP.get(type(exc), 20099)
+    trace_id = str(uuid.uuid4())
+    # 这里不追踪实际处理耗时，维持最小实现
+    return JSONResponse(
+        status_code=200,
+        content={
+            "code": code,
+            "message": str(exc) or exc.__class__.__name__,
+            "data": {},
+            "trace_id": trace_id,
+            "elapsed_ms": 0,
+            "attempts": 1,
+        },
+    )
+
+
+@app.exception_handler(Exception)
+def _handle_unexpected_error(request: Request, exc: Exception) -> JSONResponse:  # type: ignore[valid-type]
+    trace_id = str(uuid.uuid4())
+    return JSONResponse(
+        status_code=200,
+        content={
+            "code": 20099,
+            "message": "internal error",
+            "data": {},
+            "trace_id": trace_id,
+            "elapsed_ms": 0,
+            "attempts": 1,
+        },
+    )
+
+
 @app.get("/healthz")
 def healthz() -> Dict[str, Any]:
     trace_id = str(uuid.uuid4())
@@ -59,6 +117,7 @@ def healthz() -> Dict[str, Any]:
         "data": {"status": "ok"},
         "trace_id": trace_id,
         "elapsed_ms": elapsed_ms,
+        "attempts": 1,
     }
 
 
@@ -77,6 +136,7 @@ def initialize(req: InitializeRequest) -> InitializeResponse:
         data={"initialized": True},
         trace_id=trace_id,
         elapsed_ms=elapsed_ms,
+        attempts=1,
     )
 
 
@@ -112,6 +172,7 @@ def search(req: SearchRequest) -> SearchResponse:
         data={"hits": data_hits, "top_k": req.top_k, "candidate_k": (req.search_params or {}).get("candidate_k")},
         trace_id=trace_id,
         elapsed_ms=elapsed_ms,
+        attempts=1,
     )
 
 
@@ -144,6 +205,7 @@ def upsert(req: UpsertRequest) -> UpsertResponse:
         },
         trace_id=trace_id,
         elapsed_ms=elapsed_ms,
+        attempts=1,
     )
 
 
@@ -165,6 +227,7 @@ def stats() -> StatsResponse:
         },
         trace_id=trace_id,
         elapsed_ms=elapsed_ms,
+        attempts=1,
     )
 
 
@@ -185,5 +248,6 @@ def delete(req: DeleteRequest) -> DeleteResponse:
         data={"deleted": deleted},
         trace_id=trace_id,
         elapsed_ms=elapsed_ms,
+        attempts=1,
     )
 

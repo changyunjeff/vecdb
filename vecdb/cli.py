@@ -79,6 +79,28 @@ def cmd_delete(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_openapi(args: argparse.Namespace) -> int:
+    # 延迟导入以避免服务依赖在纯 CLI 场景下的加载副作用
+    try:
+        from service.http_app import app  # type: ignore
+    except Exception as exc:  # noqa: BLE001
+        print(f"failed to import service.http_app: {exc}")
+        return 2
+    schema = app.openapi()
+    text = json.dumps(schema, indent=args.indent if args.indent is not None else None, ensure_ascii=False)
+    if args.out == "-":
+        print(text)
+        return 0
+    try:
+        with open(args.out, "w", encoding="utf-8") as f:
+            f.write(text)
+        print(f"openapi schema written to {args.out}")
+        return 0
+    except OSError as exc:
+        print(f"failed to write {args.out}: {exc}")
+        return 2
+
+
 def main(argv: Any = None) -> int:
     parser = argparse.ArgumentParser(prog="vecdb", description="Unified vector DB CLI")
     parser.add_argument("--config", default=_default_config_path(), help="Path to config.yaml/json")
@@ -99,6 +121,11 @@ def main(argv: Any = None) -> int:
     g.add_argument("--ids", help="Comma-separated ids to delete", default=None)
     g.add_argument("--filter", help="JSON object as metadata filter", default=None)
     p_delete.set_defaults(func=cmd_delete)
+
+    p_openapi = sub.add_parser("openapi", help="Export service OpenAPI schema to a file or stdout")
+    p_openapi.add_argument("--out", default="openapi.json", help="Output file path or '-' for stdout")
+    p_openapi.add_argument("--indent", type=int, default=2, help="JSON indent (set empty for compact)")
+    p_openapi.set_defaults(func=cmd_openapi)
 
     args = parser.parse_args(argv)
     return int(args.func(args))

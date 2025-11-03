@@ -15,6 +15,7 @@ class InitializeResponse(BaseModel):
     data: Dict[str, Any]
     trace_id: str
     elapsed_ms: int
+    attempts: int
 
 
 class SearchRequest(BaseModel):
@@ -39,6 +40,7 @@ class SearchResponse(BaseModel):
     data: Dict[str, Any]
     trace_id: str
     elapsed_ms: int
+    attempts: int
 
 
 __all__ = [
@@ -64,6 +66,7 @@ class StatsResponse(BaseModel):
     data: Dict[str, Any]
     trace_id: str
     elapsed_ms: int
+    attempts: int
 
 
 class UpsertItem(BaseModel):
@@ -85,6 +88,7 @@ class UpsertResponse(BaseModel):
     data: Dict[str, int]  # {inserted, updated, failed}
     trace_id: str
     elapsed_ms: int
+    attempts: int
 
 
 class DeleteRequest(BaseModel):
@@ -111,4 +115,5 @@ class DeleteResponse(BaseModel):
     data: Dict[str, int]  # {deleted}
     trace_id: str
     elapsed_ms: int
+    attempts: int
 

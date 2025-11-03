@@ -33,6 +33,7 @@ from .schemas import (
     SearchResponse,
     SearchHit,
     StatsResponse,
+    IndexOpResponse,
 )
 
 
@@ -276,6 +277,57 @@ def ttl_cleanup() -> DeleteResponse:
         code=0,
         message="ok",
         data={"deleted": int(deleted)},
+        trace_id=trace_id,
+        elapsed_ms=elapsed_ms,
+        attempts=1,
+    )
+
+
+@app.post("/index/create", response_model=IndexOpResponse)
+def index_create() -> IndexOpResponse:
+    trace_id = str(uuid.uuid4())
+    start = time.time()
+    client = _ensure_client()
+    client.create_or_open_index()
+    elapsed_ms = int((time.time() - start) * 1000)
+    return IndexOpResponse(
+        code=0,
+        message="ok",
+        data={"created": True},
+        trace_id=trace_id,
+        elapsed_ms=elapsed_ms,
+        attempts=1,
+    )
+
+
+@app.post("/index/drop", response_model=IndexOpResponse)
+def index_drop() -> IndexOpResponse:
+    trace_id = str(uuid.uuid4())
+    start = time.time()
+    client = _ensure_client()
+    client.drop_index()
+    elapsed_ms = int((time.time() - start) * 1000)
+    return IndexOpResponse(
+        code=0,
+        message="ok",
+        data={"dropped": True},
+        trace_id=trace_id,
+        elapsed_ms=elapsed_ms,
+        attempts=1,
+    )
+
+
+@app.post("/index/optimize", response_model=IndexOpResponse)
+def index_optimize() -> IndexOpResponse:
+    trace_id = str(uuid.uuid4())
+    start = time.time()
+    client = _ensure_client()
+    client.optimize_index()
+    elapsed_ms = int((time.time() - start) * 1000)
+    return IndexOpResponse(
+        code=0,
+        message="ok",
+        data={"optimized": True},
         trace_id=trace_id,
         elapsed_ms=elapsed_ms,
         attempts=1,

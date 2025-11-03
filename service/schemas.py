@@ -55,6 +55,7 @@ __all__ = [
     "UpsertRequest",
     "UpsertResponse",
     "StatsResponse",
+    "IndexOpResponse",
 ]
 
 
@@ -113,6 +114,15 @@ class DeleteResponse(BaseModel):
     code: int
     message: str
     data: Dict[str, int]  # {deleted}
+    trace_id: str
+    elapsed_ms: int
+    attempts: int
+
+
+class IndexOpResponse(BaseModel):
+    code: int
+    message: str
+    data: Dict[str, Any]
     trace_id: str
     elapsed_ms: int
     attempts: int

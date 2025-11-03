@@ -265,12 +265,30 @@ class ChromaAdapter:
         if self._collection is None:
             self.create_or_open_index()
         try:
-            res = self._collection.delete(where=metadata_filter)
-            if isinstance(res, dict):
-                returned_ids = res.get("ids")
-                if isinstance(returned_ids, list):
-                    return len(returned_ids)
-            return 0
+            # 为保证返回精确删除数量，先拉取匹配的 id 再删除
+            # Chroma 的 delete(where=...) 在不同版本可能不返回 ids，这里统一为按 ids 删除
+            to_delete_ids: list[str] = []
+            try:
+                # 注意：Chroma 的 include 不支持 "ids"，ids 总是包含在返回中
+                got = self._collection.get(where=metadata_filter)  # type: ignore[arg-type]
+                ids = got.get("ids") if isinstance(got, dict) else None
+                if isinstance(ids, list):
+                    to_delete_ids = [str(i) for i in ids if i is not None]
+            except Exception:
+                # 获取失败则退化为直接调用 where 删除，但返回 0（未知）
+                res = self._collection.delete(where=metadata_filter)
+                if isinstance(res, dict):
+                    returned_ids = res.get("ids")
+                    if isinstance(returned_ids, list):
+                        return len(returned_ids)
+                return 0
+
+            if not to_delete_ids:
+                return 0
+
+            res = self._collection.delete(ids=to_delete_ids)
+            # 无论 delete 返回什么，这里都按我们已知的 ids 数量返回
+            return len(to_delete_ids)
         except Exception as exc:  # noqa: BLE001
             from ..errors import ConnectionError
 

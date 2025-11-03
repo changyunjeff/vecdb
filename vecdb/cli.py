@@ -1,8 +1,9 @@
 from __future__ import annotations
 
 import argparse
+import json
 import os
-from typing import Any
+from typing import Any, List
 
 from . import create_client, load_config_from_file, SearchQuery
 
@@ -51,6 +52,33 @@ def cmd_search(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_delete(args: argparse.Namespace) -> int:
+    cfg = load_config_from_file(args.config)
+    client = create_client(cfg)
+    client.initialize()
+    client.create_or_open_index()
+
+    if args.ids is not None:
+        ids_list: List[str] = [x.strip() for x in str(args.ids).split(",") if x.strip()]
+        if not ids_list:
+            print("--ids must contain at least one id")
+            return 2
+        deleted = client.delete(ids_list)
+    else:
+        try:
+            filt_obj = json.loads(args.filter)
+        except json.JSONDecodeError:
+            print("--filter must be valid JSON, e.g. '{\"source\": \"docs\"}'")
+            return 2
+        if not isinstance(filt_obj, dict):
+            print("--filter JSON must be an object mapping")
+            return 2
+        deleted = client.delete_by_filter(filt_obj)
+
+    print(f"deleted {deleted}")
+    return 0
+
+
 def main(argv: Any = None) -> int:
     parser = argparse.ArgumentParser(prog="vecdb", description="Unified vector DB CLI")
     parser.add_argument("--config", default=_default_config_path(), help="Path to config.yaml/json")
@@ -65,6 +93,12 @@ def main(argv: Any = None) -> int:
     p_search.add_argument("--vector", help="Comma-separated vector", default=None)
     p_search.add_argument("--top-k", type=int, default=5)
     p_search.set_defaults(func=cmd_search)
+
+    p_delete = sub.add_parser("delete", help="Delete by ids or metadata filter")
+    g = p_delete.add_mutually_exclusive_group(required=True)
+    g.add_argument("--ids", help="Comma-separated ids to delete", default=None)
+    g.add_argument("--filter", help="JSON object as metadata filter", default=None)
+    p_delete.set_defaults(func=cmd_delete)
 
     args = parser.parse_args(argv)
     return int(args.func(args))

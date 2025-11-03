@@ -7,6 +7,7 @@ from typing import Any, Dict, List
 
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse
+from contextlib import asynccontextmanager
 
 from vecdb import create_client, load_config_from_file, SearchQuery, VectorRecord, __version__
 from vecdb.errors import (
@@ -53,11 +54,22 @@ def _ensure_client() -> Any:
     return _CLIENT
 
 
-@app.on_event("startup")
-def _startup() -> None:
+@asynccontextmanager
+async def _lifespan(app: FastAPI):
     client = _ensure_client()
     client.initialize()
     client.create_or_open_index()
+    try:
+        yield
+    finally:
+        # Best-effort cleanup
+        try:
+            client.close()
+        except Exception:
+            pass
+
+# Register lifespan handler to replace deprecated on_event startup
+app.router.lifespan_context = _lifespan
 
 
 _ERROR_CODE_MAP = {

@@ -1,7 +1,7 @@
-pydantic>=2.7.0
-pyyaml>=6
+fastapi>=0.115.0,<0.116
+pydantic>=2.7.0,<2.11.0
+PyYAML>=6.0
+chromadb>=0.5.4,<0.6
+typing-extensions>=4.9.0
 python-dotenv>=0.21
-chromadb>=0.5.0
 sentence-transformers>=2.2.2
-fastapi>=0.111.0
-uvicorn>=0.30.0

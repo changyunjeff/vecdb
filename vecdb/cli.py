@@ -5,7 +5,7 @@ import json
 import os
 from typing import Any, List
 
-from . import create_client, load_config_from_file, SearchQuery
+from . import create_client, load_config_from_file, SearchQuery, __version__
 
 
 def _default_config_path() -> str:
@@ -104,6 +104,7 @@ def cmd_openapi(args: argparse.Namespace) -> int:
 def main(argv: Any = None) -> int:
     parser = argparse.ArgumentParser(prog="vecdb", description="Unified vector DB CLI")
     parser.add_argument("--config", default=_default_config_path(), help="Path to config.yaml/json")
+    parser.add_argument("-V", "--version", action="version", version=f"%(prog)s {__version__}")
 
     sub = parser.add_subparsers(dest="cmd", required=True)
 

@@ -263,3 +263,20 @@ def delete(req: DeleteRequest) -> DeleteResponse:
         attempts=1,
     )
 
+
+
+@app.post("/ttl/cleanup", response_model=DeleteResponse)
+def ttl_cleanup() -> DeleteResponse:
+    trace_id = str(uuid.uuid4())
+    start = time.time()
+    client = _ensure_client()
+    deleted = client.ttl_cleanup()
+    elapsed_ms = int((time.time() - start) * 1000)
+    return DeleteResponse(
+        code=0,
+        message="ok",
+        data={"deleted": int(deleted)},
+        trace_id=trace_id,
+        elapsed_ms=elapsed_ms,
+        attempts=1,
+    )

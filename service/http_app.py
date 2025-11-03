@@ -12,6 +12,8 @@ from vecdb import create_client, load_config_from_file, SearchQuery, VectorRecor
 from .schemas import (
     InitializeRequest,
     InitializeResponse,
+    DeleteRequest,
+    DeleteResponse,
     UpsertRequest,
     UpsertResponse,
     SearchRequest,
@@ -161,6 +163,26 @@ def stats() -> StatsResponse:
             "index_size_bytes": s.index_size_bytes,
             "provider": s.provider,
         },
+        trace_id=trace_id,
+        elapsed_ms=elapsed_ms,
+    )
+
+
+@app.post("/delete", response_model=DeleteResponse)
+def delete(req: DeleteRequest) -> DeleteResponse:
+    trace_id = str(uuid.uuid4())
+    start = time.time()
+    client = _ensure_client()
+    if req.ids is not None:
+        deleted = client.delete(req.ids)
+    else:
+        # metadata_filter 已在请求模型中保证互斥
+        deleted = client.delete_by_filter(req.metadata_filter or {})
+    elapsed_ms = int((time.time() - start) * 1000)
+    return DeleteResponse(
+        code=0,
+        message="ok",
+        data={"deleted": deleted},
         trace_id=trace_id,
         elapsed_ms=elapsed_ms,
     )

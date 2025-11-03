@@ -1,0 +1,23 @@
+[build-system]
+requires = ["setuptools>=68", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "vecdb"
+version = "0.1.0"
+description = "Unified vector DB adapter layer"
+readme = "README.md"
+requires-python = ">=3.9,<3.13"
+license = {text = "MIT"}
+
+# 依赖在 requirements.txt 中维护；发布阶段再对齐迁移到此处
+dependencies = []
+
+[project.scripts]
+vecdb = "vecdb.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["vecdb*", "service*"]
+
+

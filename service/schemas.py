@@ -47,7 +47,40 @@ __all__ = [
     "SearchRequest",
     "SearchResponse",
     "SearchHit",
+    "UpsertItem",
+    "UpsertRequest",
+    "UpsertResponse",
+    "StatsResponse",
 ]
 
 
+
+
+class StatsResponse(BaseModel):
+    code: int
+    message: str
+    data: Dict[str, Any]
+    trace_id: str
+    elapsed_ms: int
+
+
+class UpsertItem(BaseModel):
+    id: str
+    text: Optional[str] = None
+    vector: Optional[List[float]] = None
+    metadata: Optional[Dict[str, Any]] = None
+    version: Optional[int] = None
+    timestamp_ms: Optional[int] = None
+
+
+class UpsertRequest(BaseModel):
+    items: List[UpsertItem]
+
+
+class UpsertResponse(BaseModel):
+    code: int
+    message: str
+    data: Dict[str, int]  # {inserted, updated, failed}
+    trace_id: str
+    elapsed_ms: int
 

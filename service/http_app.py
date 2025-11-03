@@ -7,14 +7,17 @@ from typing import Any, Dict, List
 
 from fastapi import FastAPI
 
-from vecdb import create_client, load_config_from_file, SearchQuery, __version__
+from vecdb import create_client, load_config_from_file, SearchQuery, VectorRecord, __version__
 
 from .schemas import (
     InitializeRequest,
     InitializeResponse,
+    UpsertRequest,
+    UpsertResponse,
     SearchRequest,
     SearchResponse,
     SearchHit,
+    StatsResponse,
 )
 
 
@@ -110,4 +113,55 @@ def search(req: SearchRequest) -> SearchResponse:
     )
 
 
+
+@app.post("/upsert", response_model=UpsertResponse)
+def upsert(req: UpsertRequest) -> UpsertResponse:
+    trace_id = str(uuid.uuid4())
+    start = time.time()
+    client = _ensure_client()
+    records: List[VectorRecord] = [
+        VectorRecord(
+            id=item.id,
+            text=item.text,
+            vector=item.vector,
+            metadata=item.metadata,
+            version=item.version,
+            timestamp_ms=item.timestamp_ms,
+        )
+        for item in req.items
+    ]
+    result = client.upsert(records)
+    elapsed_ms = int((time.time() - start) * 1000)
+    return UpsertResponse(
+        code=0,
+        message="ok",
+        data={
+            "inserted": result.inserted,
+            "updated": result.updated,
+            "failed": result.failed,
+        },
+        trace_id=trace_id,
+        elapsed_ms=elapsed_ms,
+    )
+
+
+
+@app.get("/stats", response_model=StatsResponse)
+def stats() -> StatsResponse:
+    trace_id = str(uuid.uuid4())
+    start = time.time()
+    client = _ensure_client()
+    s = client.stats()
+    elapsed_ms = int((time.time() - start) * 1000)
+    return StatsResponse(
+        code=0,
+        message="ok",
+        data={
+            "vectors": s.vectors,
+            "index_size_bytes": s.index_size_bytes,
+            "provider": s.provider,
+        },
+        trace_id=trace_id,
+        elapsed_ms=elapsed_ms,
+    )
 

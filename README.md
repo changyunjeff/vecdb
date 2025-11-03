@@ -1,6 +1,6 @@
 ## 向量数据库适配层（vecdb）
 
-统一屏蔽 ChromaDB / Pinecone / Weaviate 的 API 差异，提供一致的初始化、写入、检索、管理接口。
+框架级代码骨架：提供统一的接口契约与可选 HTTP/CLI 入口，所有核心功能留白，便于后续接入 Chroma / Pinecone / Weaviate 等 provider 实现。
 
 ### 环境要求
 - Python 3.9 ~ 3.12
@@ -8,64 +8,43 @@
 ### 安装依赖
 ```bash
 # 建议使用虚拟环境
-conda activate vecdb
-(vecdb) D:\projects\vectorbd -m pip install -U pip
-(vecdb) D:\projects\vectorbd -m pip install -r requirements.txt
+python -m venv .venv
+. .venv/bin/activate  # Windows: .\.venv\Scripts\activate
+python -m pip install -U pip
+python -m pip install -r requirements.txt
 ```
 
-### 快速开始（Chroma 本地持久化）
+### 快速开始（Skeleton 演示）
 ```bash
-# 运行示例脚本
-.venv/bin/python examples/quickstart.py
-# Windows：
-.\.venv\Scripts\python .\examples\quickstart.py
+# 运行示例脚本（不触达任何底层存储，仅打印占位提示）
+python examples/quickstart.py
+
+# CLI（仅输出“未实现”）
+python -m vecdb.cli init --config examples/config.yaml
+python -m vecdb.cli search --query "hello"
+
+# HTTP（FastAPI）：
+# uvicorn service.http_app:app --reload
+# 打开 /healthz 可见健康检查；其余路由返回“未实现”。
 ```
 
-示例配置文件：`examples/config.yaml`
+示例配置文件：`examples/config.yaml`（此阶段仅示例，功能未实现）
 
 ```yaml
 provider: chroma
 index_name: demo
-extras:
-  chroma:
-    collection: demo_collection
-    persist_path: ./chroma-data
-  embedding:
-    model_name: sentence-transformers/all-MiniLM-L6-v2
-    device: auto
-    batch_size: 64
-    normalize: true
+dimension: 384
+metric: cosine
 ```
 
-### 统一用法（Python）
-```python
-from vecdb import create_client, SearchQuery, load_config_from_file
+### 目录结构
+- 代码：`vecdb/`，服务：`service/`，示例：`examples/`
+- 适配器模式：`vecdb/adapters/base.py` 定义契约，`adapters/chroma.py` 占位实现
+- 占位模块：`hybrid_search.py`、`ttl.py`、`backup.py`、`metrics.py`、`utils.py`
 
-cfg = load_config_from_file("examples/config.yaml")
-client = create_client(cfg)
-client.initialize()
-client.create_or_open_index()
+### 重要说明
+- 当前版本仅为骨架：不执行真实 I/O、不连接外部服务、不做嵌入/混排/TTL/备份等实际操作
+- 所有公共 API 已声明类型与 docstring；方法返回“未实现”或抛出 `NotImplementedError`
 
-# 写入（文本→向量）
-client.upsert_texts(ids=["1"], texts=["什么是人工智能？"], metadata=[{"lang":"zh"}])
-
-# 检索
-hits = client.search(SearchQuery(query_text="AI 定义", top_k=5))
-for h in hits:
-    print(h.id, h.similarity_score)
-
-print(client.stats())
-client.close()
-```
-
-### 开发计划（MVP）
-- Chroma 适配：已提供 `initialize/create_or_open_index/upsert/search/delete/stats` 最小闭环
-- 嵌入提供者：内置 `sentence-transformers` 懒加载与 `device=auto`
-- 混合检索：支持 candidate_k 初筛 + 基于 BM25 的关键词重排（α/β 可配）
-- 配置：支持 YAML/ENV 加载；`distance` 与 `metric` 互通（`dotproduct` 会归一为 `dot`）
-
-### 常见问题
-- 运行示例时提示未找到 Python：请先安装 Python 或检查 PATH；Windows 可尝试 `py -m venv .venv`。
-- `chromadb` 或 `sentence-transformers` 未安装：请按上文依赖步骤安装。
 
 

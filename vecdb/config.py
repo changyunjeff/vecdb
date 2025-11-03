@@ -9,6 +9,36 @@ from pydantic import BaseModel, ValidationError
 from .errors import ConfigError
 
 
+class EmbeddingConfig(BaseModel):
+    """Embedding configuration placeholder.
+
+    This model describes parameters for text-to-vector providers; no provider
+    logic is implemented at this stage.
+    """
+
+    provider: Optional[str] = None
+    model_name: Optional[str] = None
+    device: str = "auto"
+    batch_size: int = 64
+    normalize: bool = True
+    dimension: Optional[int] = None
+
+
+class RetryConfig(BaseModel):
+    """Retry/backoff configuration placeholder."""
+
+    retries: int = 2
+    backoff_factor: float = 0.5
+    jitter: float = 0.0
+
+
+class TTLConfig(BaseModel):
+    """TTL policy configuration placeholder."""
+
+    enabled: bool = False
+    field: str = "expire_at_ts"
+
+
 class VectorDBConfig(BaseModel):
     """统一配置模型（最小草案）。
 
@@ -30,6 +60,11 @@ class VectorDBConfig(BaseModel):
     # 通用运行参数（退避/限时等后续细化）
     timeout_ms: int = 10000
     retries: int = 2
+
+    # 复合配置（可选）
+    embedding: Optional[EmbeddingConfig] = None
+    retry_config: Optional[RetryConfig] = None
+    ttl: Optional[TTLConfig] = None
 
     # 预留扩展，便于向下兼容
     extras: Dict[str, Any] = {}
@@ -134,6 +169,9 @@ def load_config_from_file(path: str) -> VectorDBConfig:
 
 
 __all__ = [
+    "EmbeddingConfig",
+    "RetryConfig",
+    "TTLConfig",
     "VectorDBConfig",
     "config_from_dict",
     "load_config_from_env",

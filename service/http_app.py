@@ -1,0 +1,113 @@
+from __future__ import annotations
+
+import os
+import time
+import uuid
+from typing import Any, Dict, List
+
+from fastapi import FastAPI
+
+from vecdb import create_client, load_config_from_file, SearchQuery, __version__
+
+from .schemas import (
+    InitializeRequest,
+    InitializeResponse,
+    SearchRequest,
+    SearchResponse,
+    SearchHit,
+)
+
+
+app = FastAPI(title="vecdb service", version=__version__)
+
+
+_CLIENT = None
+
+
+def _ensure_client() -> Any:
+    global _CLIENT
+    if _CLIENT is not None:
+        return _CLIENT
+    config_path = os.getenv("VECDB_CONFIG") or os.path.join(
+        os.path.dirname(os.path.dirname(__file__)), "examples", "config.yaml"
+    )
+    cfg = load_config_from_file(config_path)
+    _CLIENT = create_client(cfg)
+    return _CLIENT
+
+
+@app.on_event("startup")
+def _startup() -> None:
+    client = _ensure_client()
+    client.initialize()
+    client.create_or_open_index()
+
+
+@app.get("/healthz")
+def healthz() -> Dict[str, Any]:
+    trace_id = str(uuid.uuid4())
+    start = time.time()
+    elapsed_ms = int((time.time() - start) * 1000)
+    return {
+        "code": 0,
+        "message": "ok",
+        "data": {"status": "ok"},
+        "trace_id": trace_id,
+        "elapsed_ms": elapsed_ms,
+    }
+
+
+@app.post("/initialize", response_model=InitializeResponse)
+def initialize(req: InitializeRequest) -> InitializeResponse:
+    trace_id = str(uuid.uuid4())
+    start = time.time()
+    client = _ensure_client()
+    client.initialize()
+    if req.create_if_missing:
+        client.create_or_open_index()
+    elapsed_ms = int((time.time() - start) * 1000)
+    return InitializeResponse(
+        code=0,
+        message="ok",
+        data={"initialized": True},
+        trace_id=trace_id,
+        elapsed_ms=elapsed_ms,
+    )
+
+
+@app.post("/search", response_model=SearchResponse)
+def search(req: SearchRequest) -> SearchResponse:
+    trace_id = str(uuid.uuid4())
+    start = time.time()
+    client = _ensure_client()
+
+    query = SearchQuery(
+        query_text=req.query_text,
+        query_vector=req.query_vector,
+        top_k=req.top_k,
+        metadata_filter=req.metadata_filter,
+        keyword_filter=req.keyword_filter,
+        search_params=req.search_params,
+    )
+    hits = client.search(query)
+
+    data_hits: List[SearchHit] = [
+        SearchHit(
+            id=h.id,
+            similarity_score=h.similarity_score,
+            metadata=h.metadata,
+            raw_content=h.raw_content,
+        )
+        for h in hits
+    ]
+    elapsed_ms = int((time.time() - start) * 1000)
+    return SearchResponse(
+        code=0,
+        message="ok",
+        data={"hits": data_hits, "top_k": req.top_k, "candidate_k": (req.search_params or {}).get("candidate_k")},
+        trace_id=trace_id,
+        elapsed_ms=elapsed_ms,
+    )
+
+
+

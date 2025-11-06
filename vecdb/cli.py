@@ -7,6 +7,12 @@ from typing import Any, List
 
 from . import load_config_from_file, __version__
 from .utils import get_logger
+from .backup import (
+    replay_failed_batches,
+    apply_replay,
+    apply_replay_items,
+    real_replay_upsert,
+)
 from .factory import _resolve_candidate_k, _resolve_alpha_beta_gamma
 logger = get_logger(__name__)
 
@@ -211,6 +217,134 @@ def cmd_upsert(args: argparse.Namespace) -> int:
     print(json.dumps(payload, ensure_ascii=False))
     return 0
 
+
+def cmd_replay(args: argparse.Namespace) -> int:
+    cfg_path = args.from_path or args.path or args.file
+    hints: dict[str, Any] = {}
+    if cfg_path is not None:
+        hints["from"] = str(cfg_path)
+    if getattr(args, "since", None) is not None:
+        hints["since"] = str(args.since)
+    if getattr(args, "dedupe", None) is not None:
+        hints["dedupe"] = "true" if bool(args.dedupe) else "false"
+
+    # Real apply path (provider upsert)
+    if getattr(args, "apply_real", False):
+        limit_val: int | None = None
+        if getattr(args, "limit", None) is not None:
+            try:
+                limit_val = int(args.limit)
+            except Exception:  # noqa: BLE001
+                limit_val = None
+        logger.info(
+            "cli_replay_apply_real",
+            extra={"event": "cli_replay_apply_real", "hints": hints, "limit": limit_val, "mode": "items"},
+        )
+        try:
+            cfg = load_config_from_file(args.config)
+            summary = real_replay_upsert(cfg, hints if hints else None, limit=limit_val)
+        except Exception as exc:  # noqa: BLE001
+            print(f"apply real replay failed: {exc}")
+            return 2
+        payload = {
+            "code": 0,
+            "message": "未实现",
+            "data": {
+                "op": "replay",
+                "apply": True,
+                "items": True,
+                "real": True,
+                "summary": {
+                    "candidates": int(summary.get("candidates", 0)),
+                    "processed": int(summary.get("processed", 0)),
+                    "succeeded": int(summary.get("succeeded", 0)),
+                    "failed": int(summary.get("failed", 0)),
+                    "skipped": int(summary.get("skipped", 0)),
+                },
+            },
+        }
+        print(json.dumps(payload, ensure_ascii=False))
+        return 0
+
+    # Count-only path (default)
+    if not getattr(args, "apply", False):
+        logger.info("cli_replay", extra={"event": "cli_replay", "hints": hints})
+        try:
+            # When --items is provided, we still want the same count semantics:
+            # reuse existing count API which aligns with id-level iteration.
+            count = replay_failed_batches(hints if hints else None)
+        except Exception as exc:  # noqa: BLE001
+            print(f"replay failed: {exc}")
+            return 2
+        payload = {
+            "code": 0,
+            "message": "未实现",
+            "data": {
+                "op": "replay",
+                "candidates": int(count),
+            },
+        }
+        print(json.dumps(payload, ensure_ascii=False))
+        return 0
+
+    # Apply mode: run a no-op handler to validate pipeline and return summary
+    limit_val: int | None = None
+    if getattr(args, "limit", None) is not None:
+        try:
+            limit_val = int(args.limit)
+        except Exception:  # noqa: BLE001
+            limit_val = None
+
+    use_items_mode = bool(getattr(args, "items", False))
+
+    if not use_items_mode:
+        def _noop_handler(_rid: str) -> bool:
+            # Minimal handler: mark as succeeded without side effects
+            return True
+
+        logger.info(
+            "cli_replay_apply",
+            extra={"event": "cli_replay_apply", "hints": hints, "limit": limit_val, "mode": "ids"},
+        )
+        try:
+            summary = apply_replay(_noop_handler, hints if hints else None, limit=limit_val)
+        except Exception as exc:  # noqa: BLE001
+            print(f"apply replay failed: {exc}")
+            return 2
+    else:
+        def _noop_item_handler(_item: dict[str, Any]) -> bool:
+            # Minimal handler for item payloads
+            return True
+
+        logger.info(
+            "cli_replay_apply_items",
+            extra={"event": "cli_replay_apply_items", "hints": hints, "limit": limit_val, "mode": "items"},
+        )
+        try:
+            summary = apply_replay_items(_noop_item_handler, hints if hints else None, limit=limit_val)
+        except Exception as exc:  # noqa: BLE001
+            print(f"apply replay(items) failed: {exc}")
+            return 2
+
+    payload = {
+        "code": 0,
+        "message": "未实现",
+        "data": {
+            "op": "replay",
+            "apply": True,
+            "items": use_items_mode,
+            "summary": {
+                "candidates": int(summary.get("candidates", 0)),
+                "processed": int(summary.get("processed", 0)),
+                "succeeded": int(summary.get("succeeded", 0)),
+                "failed": int(summary.get("failed", 0)),
+                "skipped": int(summary.get("skipped", 0)),
+            },
+        },
+    }
+    print(json.dumps(payload, ensure_ascii=False))
+    return 0
+
 def cmd_openapi(args: argparse.Namespace) -> int:
     # 延迟导入以避免服务依赖在纯 CLI 场景下的加载副作用
     try:
@@ -274,6 +408,26 @@ def main(argv: Any = None) -> int:
     p_openapi.add_argument("--out", default="openapi.json", help="Output file path or '-' for stdout")
     p_openapi.add_argument("--indent", type=int, default=2, help="JSON indent (set empty for compact)")
     p_openapi.set_defaults(func=cmd_openapi)
+
+    p_replay = sub.add_parser("replay", help="Scan backup NDJSON; optionally apply a no-op replay")
+    p_replay.add_argument("--from", dest="from_path", default=None, help="Path to NDJSON file")
+    p_replay.add_argument("--path", dest="path", default=None, help="Alias for --from")
+    p_replay.add_argument("--file", dest="file", default=None, help="Alias for --from")
+    p_replay.add_argument("--since", dest="since", default=None, help="Epoch ms lower bound")
+    p_replay.add_argument("--dedupe", action="store_true", help="Dedupe by id")
+    p_replay.add_argument("--apply", action="store_true", help="Apply a no-op replay and return summary")
+    p_replay.add_argument(
+        "--apply-real",
+        action="store_true",
+        help="Apply real replay by upserting via provider client",
+    )
+    p_replay.add_argument(
+        "--items",
+        action="store_true",
+        help="Use item-level mode (full payload) when scanning/applying",
+    )
+    p_replay.add_argument("--limit", type=int, default=None, help="Max number of items to apply")
+    p_replay.set_defaults(func=cmd_replay)
 
     args = parser.parse_args(argv)
     return int(args.func(args))

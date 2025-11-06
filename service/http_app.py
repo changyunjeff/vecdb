@@ -11,6 +11,8 @@ from vecdb import __version__
 from vecdb import load_config_from_file, create_client
 from vecdb.factory import create_async_client, _resolve_candidate_k, _resolve_alpha_beta_gamma
 from vecdb.embeddings.provider import create_text_embedder
+from vecdb.hybrid_search import Scorer, CandidateCache, make_query_key
+from vecdb.metrics import with_retry, with_timeout, async_with_retry, async_with_timeout
 from vecdb.errors import VectorDBError, DimensionMismatchError
 from vecdb.interfaces import VectorRecord
 from vecdb.utils import get_logger
@@ -38,6 +40,29 @@ def _default_config_path() -> str:
     if env:
         return env
     return os.path.join(os.path.dirname(os.path.dirname(__file__)), "examples", "config.yaml")
+
+
+# ---- Candidate cache (process-local) -------------------------------------
+def _env_int(name: str, default: int) -> int:
+    try:
+        v = os.getenv(name) or os.getenv(name.lower())
+        return int(v) if v is not None else int(default)
+    except Exception:
+        return int(default)
+
+
+def _env_float(name: str, default: float) -> float:
+    try:
+        v = os.getenv(name) or os.getenv(name.lower())
+        return float(v) if v is not None else float(default)
+    except Exception:
+        return float(default)
+
+
+_CAND_CACHE = CandidateCache(
+    max_entries=_env_int("VECDB_CAND_CACHE_MAX", 1024),
+    ttl_seconds=_env_float("VECDB_CAND_CACHE_TTL", 30.0),
+)
 
 
 @app.get("/healthz")
@@ -69,18 +94,35 @@ def healthz() -> Dict[str, Any]:
 def initialize(req: InitializeRequest) -> InitializeResponse:
     trace_id = str(uuid.uuid4())
     start = time.time()
-    # Minimal: load config from file path (VECDB_CONFIG or examples/config.yaml)
+    # Load config and best-effort initialize adapter and index
     data: Dict[str, Any] = {"initialized": False}
     try:
         cfg = load_config_from_file(_default_config_path())
-        # Expose basic config context for observability; avoid backend calls at this stage
         data.update({
-            "initialized": True,
             "provider": cfg.provider,
             "index_name": cfg.index_name,
             "dimension": cfg.dimension,
             "metric": cfg.metric,
         })
+        try:
+            client = create_client(cfg)
+            # Initialize underlying provider client
+            try:
+                client.initialize()
+                data["adapter_initialized"] = True
+            except (VectorDBError, NotImplementedError):
+                data["adapter_initialized"] = False
+            # Create or open index when requested
+            if bool(getattr(req, "create_if_missing", True)):
+                try:
+                    client.create_or_open_index()
+                    data["index_ready"] = True
+                except (VectorDBError, NotImplementedError):
+                    data["index_ready"] = False
+            data["initialized"] = True
+        except VectorDBError:
+            # Configuration/provider errors → keep minimal defaults
+            pass
     except Exception:
         # Keep minimal defaults on config errors
         pass
@@ -165,6 +207,15 @@ def search(req: SearchRequest) -> SearchResponse:
         if os.getenv("VECDB_USE_REAL_SEARCH") == "1":
             cfg_real = load_config_from_file(_default_config_path())
             cli_real = create_client(cfg_real)
+            # Resolve cross-cutting controls
+            try:
+                _max_attempts = 1 + max(0, int(getattr(cfg_real, "retries", 0) or 0))
+            except Exception:
+                _max_attempts = 1
+            try:
+                _timeout_ms = int(getattr(cfg_real, "timeout_ms", 10_000) or 10_000)
+            except Exception:
+                _timeout_ms = 10_000
             # Determine query vector: prefer explicit, else embed query_text if configured
             qvec = req.query_vector
             if qvec is None and req.query_text is not None:
@@ -173,43 +224,57 @@ def search(req: SearchRequest) -> SearchResponse:
                     qvec = embedder.embed_one(req.query_text)
             if qvec is not None:
                 from vecdb.interfaces import SearchQuery as _SQ  # local import
-                results = cli_real.search(
-                    _SQ(
-                        query_vector=qvec,
-                        top_k=int(candidate_k) if candidate_k is not None else int(req.top_k),
-                        metadata_filter=req.metadata_filter,
-                        keyword_filter=req.keyword_filter,
-                        search_params=req.search_params,
-                    )
+                # Candidate cache lookup (pre-rerank)
+                model_name = getattr(getattr(cfg_real, "embedding", None), "model_name", None)
+                qkey = make_query_key(
+                    model=model_name,
+                    query_text=None,
+                    query_vector=qvec,
+                    metadata_filter=req.metadata_filter,
                 )
-                hits = [
-                    SearchHit(id=r.id, similarity_score=r.similarity_score, metadata=r.metadata, raw_content=r.raw_content)
-                    for r in results
-                ]
-                # Optional lightweight keyword rerank if beta>0 and we have text or keyword_filter
+                cached_hits = _CAND_CACHE.get(qkey)
+                if cached_hits is None:
+                    def _do_search() -> Any:
+                        return cli_real.search(
+                            _SQ(
+                                query_vector=qvec,
+                                top_k=int(candidate_k) if candidate_k is not None else int(req.top_k),
+                                metadata_filter=req.metadata_filter,
+                                keyword_filter=req.keyword_filter,
+                                search_params=req.search_params,
+                            )
+                        )
+                    _search_wrapped = with_timeout(timeout_ms=_timeout_ms)(
+                        with_retry(max_attempts=_max_attempts)(_do_search)
+                    )
+                    results = _search_wrapped()
+                    hits = [
+                        SearchHit(id=r.id, similarity_score=r.similarity_score, metadata=r.metadata, raw_content=r.raw_content)
+                        for r in results
+                    ]
+                    # Cache full candidate set (pre-rerank)
+                    _CAND_CACHE.set(qkey, hits)
+                else:
+                    hits = list(cached_hits)
+                # Build candidates and optionally rerank using Scorer
+                # Only rerank when beta>0 and keyword basis is non-empty
                 try:
-                    need_kw = (float(beta) > 0.0)
+                    need_kw = float(beta) > 0.0
                 except Exception:
                     need_kw = False
                 if need_kw and hits:
                     basis = (req.keyword_filter or req.query_text or "").strip()
-                    tokens = [t for t in basis.lower().split() if t]
-                    if tokens:
-                        def kw_score(doc: str | None) -> float:
-                            if not isinstance(doc, str) or not doc:
-                                return 0.0
-                            text_l = doc.lower()
-                            return float(sum(1 for t in tokens if t in text_l))
-                        kw_scores = [kw_score(h.raw_content) for h in hits]
-                        max_kw = max(kw_scores) if kw_scores else 0.0
-                        def final_score(h: SearchHit, idx: int) -> float:
-                            sim = float(h.similarity_score)
-                            kw = (kw_scores[idx] / max_kw) if max_kw > 0 else 0.0
-                            return float(alpha) * sim + float(beta) * kw + float(gamma) * 0.0
-                        scored = [(final_score(h, i), h) for i, h in enumerate(hits)]
-                        scored.sort(key=lambda x: x[0], reverse=True)
-                        # Update similarity_score to reflect final blended score
-                        hits = [SearchHit(id=h.id, similarity_score=s, metadata=h.metadata, raw_content=h.raw_content) for s, h in scored]
+                    if basis:
+                        scorer = Scorer(alpha=float(alpha), beta=float(beta))
+                        candidates = [
+                            (h.id, float(h.similarity_score), h.raw_content, h.metadata)
+                            for h in hits
+                        ]
+                        reranked = scorer.rerank(candidates, keyword=basis)
+                        hits = [
+                            SearchHit(id=i, similarity_score=s, metadata=m, raw_content=d)
+                            for (i, s, m, d) in reranked
+                        ]
                 # Truncate to requested top_k
                 data_hits = hits[: int(req.top_k)]
     except Exception:
@@ -220,7 +285,20 @@ def search(req: SearchRequest) -> SearchResponse:
     try:
         cfg_stats = load_config_from_file(_default_config_path())
         client_stats = create_client(cfg_stats)
-        st = client_stats.stats()
+        try:
+            _max_attempts_s = 1 + max(0, int(getattr(cfg_stats, "retries", 0) or 0))
+        except Exception:
+            _max_attempts_s = 1
+        try:
+            _timeout_ms_s = int(getattr(cfg_stats, "timeout_ms", 10_000) or 10_000)
+        except Exception:
+            _timeout_ms_s = 10_000
+        def _do_stats() -> Any:
+            return client_stats.stats()
+        _stats_wrapped = with_timeout(timeout_ms=_timeout_ms_s)(
+            with_retry(max_attempts=_max_attempts_s)(_do_stats)
+        )
+        st = _stats_wrapped()
         vectors_total = int(st.vectors)
     except VectorDBError:
         vectors_total = None
@@ -318,6 +396,14 @@ async def search_async(req: SearchRequest) -> SearchResponse:
         if os.getenv("VECDB_USE_REAL_SEARCH") == "1":
             cfg_real = load_config_from_file(_default_config_path())
             cli_real = create_async_client(cfg_real)
+            try:
+                _max_attempts = 1 + max(0, int(getattr(cfg_real, "retries", 0) or 0))
+            except Exception:
+                _max_attempts = 1
+            try:
+                _timeout_ms = int(getattr(cfg_real, "timeout_ms", 10_000) or 10_000)
+            except Exception:
+                _timeout_ms = 10_000
             qvec = req.query_vector
             if qvec is None and req.query_text is not None:
                 embedder = create_text_embedder(cfg_real)
@@ -325,41 +411,54 @@ async def search_async(req: SearchRequest) -> SearchResponse:
                     qvec = embedder.embed_one(req.query_text)
             if qvec is not None:
                 from vecdb.interfaces import SearchQuery as _SQ  # local import
-                results = await cli_real.search(
-                    _SQ(
-                        query_vector=qvec,
-                        top_k=int(candidate_k) if candidate_k is not None else int(req.top_k),
-                        metadata_filter=req.metadata_filter,
-                        keyword_filter=req.keyword_filter,
-                        search_params=req.search_params,
-                    )
+                # Candidate cache lookup (pre-rerank)
+                model_name = getattr(getattr(cfg_real, "embedding", None), "model_name", None)
+                qkey = make_query_key(
+                    model=model_name,
+                    query_text=None,
+                    query_vector=qvec,
+                    metadata_filter=req.metadata_filter,
                 )
-                hits = [
-                    SearchHit(id=r.id, similarity_score=r.similarity_score, metadata=r.metadata, raw_content=r.raw_content)
-                    for r in results
-                ]
+                cached_hits = _CAND_CACHE.get(qkey)
+                if cached_hits is None:
+                    async def _do_search() -> Any:
+                        return await cli_real.search(
+                            _SQ(
+                                query_vector=qvec,
+                                top_k=int(candidate_k) if candidate_k is not None else int(req.top_k),
+                                metadata_filter=req.metadata_filter,
+                                keyword_filter=req.keyword_filter,
+                                search_params=req.search_params,
+                            )
+                        )
+                    _search_wrapped = async_with_timeout(timeout_ms=_timeout_ms)(
+                        async_with_retry(max_attempts=_max_attempts)(_do_search)
+                    )
+                    results = await _search_wrapped()
+                    hits = [
+                        SearchHit(id=r.id, similarity_score=r.similarity_score, metadata=r.metadata, raw_content=r.raw_content)
+                        for r in results
+                    ]
+                    _CAND_CACHE.set(qkey, hits)
+                else:
+                    hits = list(cached_hits)
                 try:
-                    need_kw = (float(beta) > 0.0)
+                    need_kw = float(beta) > 0.0
                 except Exception:
                     need_kw = False
                 if need_kw and hits:
                     basis = (req.keyword_filter or req.query_text or "").strip()
-                    tokens = [t for t in basis.lower().split() if t]
-                    if tokens:
-                        def kw_score(doc: str | None) -> float:
-                            if not isinstance(doc, str) or not doc:
-                                return 0.0
-                            text_l = doc.lower()
-                            return float(sum(1 for t in tokens if t in text_l))
-                        kw_scores = [kw_score(h.raw_content) for h in hits]
-                        max_kw = max(kw_scores) if kw_scores else 0.0
-                        def final_score(h: SearchHit, idx: int) -> float:
-                            sim = float(h.similarity_score)
-                            kw = (kw_scores[idx] / max_kw) if max_kw > 0 else 0.0
-                            return float(alpha) * sim + float(beta) * kw + float(gamma) * 0.0
-                        scored = [(final_score(h, i), h) for i, h in enumerate(hits)]
-                        scored.sort(key=lambda x: x[0], reverse=True)
-                        hits = [SearchHit(id=h.id, similarity_score=s, metadata=h.metadata, raw_content=h.raw_content) for s, h in scored]
+                    if basis:
+                        scorer = Scorer(alpha=float(alpha), beta=float(beta))
+                        candidates = [
+                            (h.id, float(h.similarity_score), h.raw_content, h.metadata)
+                            for h in hits
+                        ]
+                        reranked = scorer.rerank(candidates, keyword=basis)
+                        hits = [
+                            SearchHit(id=i, similarity_score=s, metadata=m, raw_content=d)
+                            for (i, s, m, d) in reranked
+                        ]
                 data_hits = hits[: int(req.top_k)]
     except Exception:
         data_hits = []
@@ -367,7 +466,20 @@ async def search_async(req: SearchRequest) -> SearchResponse:
     try:
         cfg_stats = load_config_from_file(_default_config_path())
         client_stats = create_async_client(cfg_stats)
-        st = await client_stats.stats()
+        try:
+            _max_attempts_s = 1 + max(0, int(getattr(cfg_stats, "retries", 0) or 0))
+        except Exception:
+            _max_attempts_s = 1
+        try:
+            _timeout_ms_s = int(getattr(cfg_stats, "timeout_ms", 10_000) or 10_000)
+        except Exception:
+            _timeout_ms_s = 10_000
+        async def _do_stats() -> Any:
+            return await client_stats.stats()
+        _stats_wrapped = async_with_timeout(timeout_ms=_timeout_ms_s)(
+            async_with_retry(max_attempts=_max_attempts_s)(_do_stats)
+        )
+        st = await _stats_wrapped()
         vectors_total = int(st.vectors)
     except VectorDBError:
         vectors_total = None
@@ -771,11 +883,17 @@ def index_create() -> IndexOpResponse:
     data: Dict[str, Any] = {"created": False}
     try:
         cfg = load_config_from_file(_default_config_path())
+        client = create_client(cfg)
+        try:
+            client.create_or_open_index()
+            data["created"] = True
+        except (VectorDBError, NotImplementedError):
+            data["created"] = False
         data.update({
             "provider": cfg.provider,
             "index_name": cfg.index_name,
         })
-    except Exception:
+    except VectorDBError:
         pass
     elapsed_ms = int((time.time() - start) * 1000)
     resp = IndexOpResponse(
@@ -805,11 +923,17 @@ async def index_create_async() -> IndexOpResponse:
     data: Dict[str, Any] = {"created": False}
     try:
         cfg = load_config_from_file(_default_config_path())
+        client = create_async_client(cfg)
+        try:
+            await client.create_or_open_index()
+            data["created"] = True
+        except (VectorDBError, NotImplementedError):
+            data["created"] = False
         data.update({
             "provider": cfg.provider,
             "index_name": cfg.index_name,
         })
-    except Exception:
+    except VectorDBError:
         pass
     elapsed_ms = int((time.time() - start) * 1000)
     resp = IndexOpResponse(
@@ -838,11 +962,17 @@ def index_drop() -> IndexOpResponse:
     data: Dict[str, Any] = {"dropped": False}
     try:
         cfg = load_config_from_file(_default_config_path())
+        client = create_client(cfg)
+        try:
+            client.drop_index()
+            data["dropped"] = True
+        except (VectorDBError, NotImplementedError):
+            data["dropped"] = False
         data.update({
             "provider": cfg.provider,
             "index_name": cfg.index_name,
         })
-    except Exception:
+    except VectorDBError:
         pass
     elapsed_ms = int((time.time() - start) * 1000)
     resp = IndexOpResponse(
@@ -872,11 +1002,17 @@ async def index_drop_async() -> IndexOpResponse:
     data: Dict[str, Any] = {"dropped": False}
     try:
         cfg = load_config_from_file(_default_config_path())
+        client = create_async_client(cfg)
+        try:
+            await client.drop_index()
+            data["dropped"] = True
+        except (VectorDBError, NotImplementedError):
+            data["dropped"] = False
         data.update({
             "provider": cfg.provider,
             "index_name": cfg.index_name,
         })
-    except Exception:
+    except VectorDBError:
         pass
     elapsed_ms = int((time.time() - start) * 1000)
     resp = IndexOpResponse(
@@ -905,11 +1041,17 @@ def index_optimize() -> IndexOpResponse:
     data: Dict[str, Any] = {"optimized": False}
     try:
         cfg = load_config_from_file(_default_config_path())
+        client = create_client(cfg)
+        try:
+            client.optimize_index()
+            data["optimized"] = True
+        except (VectorDBError, NotImplementedError):
+            data["optimized"] = False
         data.update({
             "provider": cfg.provider,
             "index_name": cfg.index_name,
         })
-    except Exception:
+    except VectorDBError:
         pass
     elapsed_ms = int((time.time() - start) * 1000)
     resp = IndexOpResponse(
@@ -939,11 +1081,17 @@ async def index_optimize_async() -> IndexOpResponse:
     data: Dict[str, Any] = {"optimized": False}
     try:
         cfg = load_config_from_file(_default_config_path())
+        client = create_async_client(cfg)
+        try:
+            await client.optimize_index()
+            data["optimized"] = True
+        except (VectorDBError, NotImplementedError):
+            data["optimized"] = False
         data.update({
             "provider": cfg.provider,
             "index_name": cfg.index_name,
         })
-    except Exception:
+    except VectorDBError:
         pass
     elapsed_ms = int((time.time() - start) * 1000)
     resp = IndexOpResponse(

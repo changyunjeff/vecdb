@@ -3,6 +3,7 @@ from __future__ import annotations
 from typing import Any, Dict, List, Optional
 
 from .base import BaseAdapter
+from .. import utils
 from ..config import VectorDBConfig
 from ..errors import ConfigError, VectorDBError
 from ..interfaces import (
@@ -54,23 +55,42 @@ class ChromaAdapter(BaseAdapter):
         if self._client is not None:
             return self._client
         chromadb = self._import_chromadb()
+        # Resolve configuration from extras and ENV fallbacks
+        import os
+
         extras = self._config.extras or {}
         chroma_cfg = extras.get("chroma", {}) if isinstance(extras.get("chroma", {}), dict) else {}
-        host = chroma_cfg.get("host") if isinstance(chroma_cfg, dict) else None
-        port = chroma_cfg.get("port") if isinstance(chroma_cfg, dict) else None
-        ssl = chroma_cfg.get("ssl") if isinstance(chroma_cfg, dict) else None
-        persist_path = chroma_cfg.get("persist_path") if isinstance(chroma_cfg, dict) else None
-        if host:
-            self._client = chromadb.HttpClient(host=str(host), port=int(port or 8000), ssl=bool(ssl or False))
-        elif persist_path:
-            self._client = chromadb.PersistentClient(path=str(persist_path))
-        else:
-            # Ephemeral/in-memory client (best effort across versions)
-            try:
-                self._client = chromadb.Client()  # type: ignore[attr-defined]
-            except Exception:
-                # Fallback to persistent client in current working directory
-                self._client = chromadb.PersistentClient(path="./chroma-data")
+        host = chroma_cfg.get("host") or os.getenv("CHROMA_HOST") or os.getenv("chroma_host")
+        port = chroma_cfg.get("port") or os.getenv("CHROMA_PORT") or os.getenv("chroma_port")
+        ssl = chroma_cfg.get("ssl")
+        if ssl is None:
+            env_ssl = os.getenv("CHROMA_SSL") or os.getenv("chroma_ssl")
+            if env_ssl is not None:
+                ssl = str(env_ssl).lower() in {"1", "true", "yes"}
+        persist_path = chroma_cfg.get("persist_path") or os.getenv("CHROMA_PERSIST_PATH") or os.getenv("chroma_persist_path")
+
+        try:
+            if host:
+                self._client = chromadb.HttpClient(host=str(host), port=int(port or 8000), ssl=bool(ssl or False))
+                # Best-effort connectivity check (HttpClient provides heartbeat in many versions)
+                try:
+                    hb = getattr(self._client, "heartbeat", None)
+                    if callable(hb):
+                        _ = hb()
+                except Exception:
+                    # Don't fail hard here; network hiccups may be transient
+                    pass
+            elif persist_path:
+                self._client = chromadb.PersistentClient(path=str(persist_path))
+            else:
+                # Ephemeral/in-memory client (best effort across versions)
+                try:
+                    self._client = chromadb.Client()  # type: ignore[attr-defined]
+                except Exception:
+                    # Fallback to persistent client in current working directory
+                    self._client = chromadb.PersistentClient(path="./chroma-data")
+        except Exception as exc:  # noqa: BLE001
+            raise ConfigError(f"Failed to initialize Chroma client: {exc}") from exc
         return self._client
 
     def _ensure_collection(self) -> Any:
@@ -166,7 +186,8 @@ class ChromaAdapter(BaseAdapter):
             raise ValueError("metadata_filter must be a dict")
         col = self._ensure_collection()
         try:
-            res = col.delete(where=metadata_filter)
+            mapped = utils.map_filter_dsl(str(self._config.provider), metadata_filter)
+            res = col.delete(where=mapped)
             if isinstance(res, dict) and isinstance(res.get("ids"), list):
                 return len(res.get("ids", []))
             # If backend doesn't return details, we can't know count cheaply; return 0 as conservative
@@ -184,7 +205,9 @@ class ChromaAdapter(BaseAdapter):
             return []
         col = self._ensure_collection()
         include = ["distances", "metadatas", "documents"]
-        where = query.metadata_filter if isinstance(query.metadata_filter, dict) else None
+        where = None
+        if isinstance(query.metadata_filter, dict):
+            where = utils.map_filter_dsl(str(self._config.provider), query.metadata_filter)
         res = col.query(query_embeddings=[list(query.query_vector)], n_results=int(query.top_k), where=where, include=include)
         ids = (res.get("ids") or [[]])[0]
         dists = (res.get("distances") or [[]])[0]

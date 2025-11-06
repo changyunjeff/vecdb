@@ -3,10 +3,16 @@ from __future__ import annotations
 import time
 import uuid
 from typing import Any, Dict, List
+import os
 
 from fastapi import FastAPI
 
 from vecdb import __version__
+from vecdb import load_config_from_file, create_client
+from vecdb.factory import create_async_client, _resolve_candidate_k, _resolve_alpha_beta_gamma
+from vecdb.embeddings.provider import create_text_embedder
+from vecdb.errors import VectorDBError, DimensionMismatchError
+from vecdb.interfaces import VectorRecord
 from vecdb.utils import get_logger
 from .schemas import (
     InitializeRequest,
@@ -25,6 +31,13 @@ from .schemas import (
 
 app = FastAPI(title="vecdb service", version=__version__)
 logger = get_logger(__name__)
+
+
+def _default_config_path() -> str:
+    env = os.getenv("VECDB_CONFIG")
+    if env:
+        return env
+    return os.path.join(os.path.dirname(os.path.dirname(__file__)), "examples", "config.yaml")
 
 
 @app.get("/healthz")
@@ -56,12 +69,26 @@ def healthz() -> Dict[str, Any]:
 def initialize(req: InitializeRequest) -> InitializeResponse:
     trace_id = str(uuid.uuid4())
     start = time.time()
-    # Skeleton: no backend interaction
+    # Minimal: load config from file path (VECDB_CONFIG or examples/config.yaml)
+    data: Dict[str, Any] = {"initialized": False}
+    try:
+        cfg = load_config_from_file(_default_config_path())
+        # Expose basic config context for observability; avoid backend calls at this stage
+        data.update({
+            "initialized": True,
+            "provider": cfg.provider,
+            "index_name": cfg.index_name,
+            "dimension": cfg.dimension,
+            "metric": cfg.metric,
+        })
+    except Exception:
+        # Keep minimal defaults on config errors
+        pass
     elapsed_ms = int((time.time() - start) * 1000)
     resp = InitializeResponse(
         code=0,
         message="未实现",
-        data={"initialized": False},
+        data=data,
         trace_id=trace_id,
         elapsed_ms=elapsed_ms,
         attempts=1,
@@ -82,13 +109,140 @@ def initialize(req: InitializeRequest) -> InitializeResponse:
 def search(req: SearchRequest) -> SearchResponse:
     trace_id = str(uuid.uuid4())
     start = time.time()
-    # Skeleton: always return empty hits
+    # Resolve candidate_k and alpha/beta/gamma early for potential real search and response echo
     data_hits: List[SearchHit] = []
+    candidate_k = (req.search_params or {}).get("candidate_k")
+    if candidate_k is None:
+        try:
+            tk = int(req.top_k)
+        except Exception:
+            tk = 10
+        default_val = max(5 * tk, 200)
+        try:
+            cfg_ck = load_config_from_file(_default_config_path())
+            candidate_k = _resolve_candidate_k(cfg_ck, default=default_val)
+        except Exception:
+            candidate_k = default_val
+    try:
+        candidate_k = max(int(candidate_k), int(req.top_k))
+    except Exception:
+        pass
+    params = req.search_params or {}
+    def _as_float(val: Any) -> float:
+        return float(val)
+
+    alpha = None
+    beta = None
+    gamma = None
+    try:
+        if "alpha" in params:
+            alpha = _as_float(params["alpha"])
+    except Exception:
+        alpha = None
+    try:
+        if "beta" in params:
+            beta = _as_float(params["beta"])
+    except Exception:
+        beta = None
+    try:
+        if "gamma" in params:
+            gamma = _as_float(params["gamma"])
+    except Exception:
+        gamma = None
+    try:
+        cfg_abg = load_config_from_file(_default_config_path())
+        a_def, b_def, g_def = _resolve_alpha_beta_gamma(cfg_abg, defaults=(0.7, 0.3, 0.0))
+    except Exception:
+        a_def, b_def, g_def = (0.7, 0.3, 0.0)
+    if alpha is None:
+        alpha = a_def
+    if beta is None:
+        beta = b_def
+    if gamma is None:
+        gamma = g_def
+    # Optionally perform real adapter search when explicitly enabled via ENV
+    try:
+        if os.getenv("VECDB_USE_REAL_SEARCH") == "1":
+            cfg_real = load_config_from_file(_default_config_path())
+            cli_real = create_client(cfg_real)
+            # Determine query vector: prefer explicit, else embed query_text if configured
+            qvec = req.query_vector
+            if qvec is None and req.query_text is not None:
+                embedder = create_text_embedder(cfg_real)
+                if embedder is not None:
+                    qvec = embedder.embed_one(req.query_text)
+            if qvec is not None:
+                from vecdb.interfaces import SearchQuery as _SQ  # local import
+                results = cli_real.search(
+                    _SQ(
+                        query_vector=qvec,
+                        top_k=int(candidate_k) if candidate_k is not None else int(req.top_k),
+                        metadata_filter=req.metadata_filter,
+                        keyword_filter=req.keyword_filter,
+                        search_params=req.search_params,
+                    )
+                )
+                hits = [
+                    SearchHit(id=r.id, similarity_score=r.similarity_score, metadata=r.metadata, raw_content=r.raw_content)
+                    for r in results
+                ]
+                # Optional lightweight keyword rerank if beta>0 and we have text or keyword_filter
+                try:
+                    need_kw = (float(beta) > 0.0)
+                except Exception:
+                    need_kw = False
+                if need_kw and hits:
+                    basis = (req.keyword_filter or req.query_text or "").strip()
+                    tokens = [t for t in basis.lower().split() if t]
+                    if tokens:
+                        def kw_score(doc: str | None) -> float:
+                            if not isinstance(doc, str) or not doc:
+                                return 0.0
+                            text_l = doc.lower()
+                            return float(sum(1 for t in tokens if t in text_l))
+                        kw_scores = [kw_score(h.raw_content) for h in hits]
+                        max_kw = max(kw_scores) if kw_scores else 0.0
+                        def final_score(h: SearchHit, idx: int) -> float:
+                            sim = float(h.similarity_score)
+                            kw = (kw_scores[idx] / max_kw) if max_kw > 0 else 0.0
+                            return float(alpha) * sim + float(beta) * kw + float(gamma) * 0.0
+                        scored = [(final_score(h, i), h) for i, h in enumerate(hits)]
+                        scored.sort(key=lambda x: x[0], reverse=True)
+                        # Update similarity_score to reflect final blended score
+                        hits = [SearchHit(id=h.id, similarity_score=s, metadata=h.metadata, raw_content=h.raw_content) for s, h in scored]
+                # Truncate to requested top_k
+                data_hits = hits[: int(req.top_k)]
+    except Exception:
+        # Fall back silently to skeleton behavior
+        data_hits = []
+    # Best-effort vectors_total from stats(); fallback to None on errors
+    vectors_total = None
+    try:
+        cfg_stats = load_config_from_file(_default_config_path())
+        client_stats = create_client(cfg_stats)
+        st = client_stats.stats()
+        vectors_total = int(st.vectors)
+    except VectorDBError:
+        vectors_total = None
+
     elapsed_ms = int((time.time() - start) * 1000)
     resp = SearchResponse(
         code=0,
         message="未实现",
-        data={"hits": data_hits, "top_k": req.top_k, "candidate_k": (req.search_params or {}).get("candidate_k")},
+        data={
+            "hits": data_hits,
+            "affected": len(data_hits),
+            "top_k": req.top_k,
+            "candidate_k": candidate_k,
+            "alpha": alpha,
+            "beta": beta,
+            "gamma": gamma,
+            "vectors_total": vectors_total,
+            "query_text": req.query_text,
+            "metadata_filter": req.metadata_filter,
+            "keyword_filter": req.keyword_filter,
+            "search_params": req.search_params,
+        },
         trace_id=trace_id,
         elapsed_ms=elapsed_ms,
         attempts=1,
@@ -106,20 +260,192 @@ def search(req: SearchRequest) -> SearchResponse:
     return resp
 
 
+@app.post("/search/async", response_model=SearchResponse)
+async def search_async(req: SearchRequest) -> SearchResponse:
+    trace_id = str(uuid.uuid4())
+    start = time.time()
+    data_hits: List[SearchHit] = []
+    candidate_k = (req.search_params or {}).get("candidate_k")
+    if candidate_k is None:
+        try:
+            tk = int(req.top_k)
+        except Exception:
+            tk = 10
+        default_val = max(5 * tk, 200)
+        try:
+            cfg_ck = load_config_from_file(_default_config_path())
+            candidate_k = _resolve_candidate_k(cfg_ck, default=default_val)
+        except Exception:
+            candidate_k = default_val
+    try:
+        candidate_k = max(int(candidate_k), int(req.top_k))
+    except Exception:
+        pass
+    params = req.search_params or {}
+    def _as_float(val: Any) -> float:
+        return float(val)
+
+    alpha = None
+    beta = None
+    gamma = None
+    try:
+        if "alpha" in params:
+            alpha = _as_float(params["alpha"])
+    except Exception:
+        alpha = None
+    try:
+        if "beta" in params:
+            beta = _as_float(params["beta"])
+    except Exception:
+        beta = None
+    try:
+        if "gamma" in params:
+            gamma = _as_float(params["gamma"])
+    except Exception:
+        gamma = None
+    try:
+        cfg_abg = load_config_from_file(_default_config_path())
+        a_def, b_def, g_def = _resolve_alpha_beta_gamma(cfg_abg, defaults=(0.7, 0.3, 0.0))
+    except Exception:
+        a_def, b_def, g_def = (0.7, 0.3, 0.0)
+    if alpha is None:
+        alpha = a_def
+    if beta is None:
+        beta = b_def
+    if gamma is None:
+        gamma = g_def
+    try:
+        if os.getenv("VECDB_USE_REAL_SEARCH") == "1":
+            cfg_real = load_config_from_file(_default_config_path())
+            cli_real = create_async_client(cfg_real)
+            qvec = req.query_vector
+            if qvec is None and req.query_text is not None:
+                embedder = create_text_embedder(cfg_real)
+                if embedder is not None:
+                    qvec = embedder.embed_one(req.query_text)
+            if qvec is not None:
+                from vecdb.interfaces import SearchQuery as _SQ  # local import
+                results = await cli_real.search(
+                    _SQ(
+                        query_vector=qvec,
+                        top_k=int(candidate_k) if candidate_k is not None else int(req.top_k),
+                        metadata_filter=req.metadata_filter,
+                        keyword_filter=req.keyword_filter,
+                        search_params=req.search_params,
+                    )
+                )
+                hits = [
+                    SearchHit(id=r.id, similarity_score=r.similarity_score, metadata=r.metadata, raw_content=r.raw_content)
+                    for r in results
+                ]
+                try:
+                    need_kw = (float(beta) > 0.0)
+                except Exception:
+                    need_kw = False
+                if need_kw and hits:
+                    basis = (req.keyword_filter or req.query_text or "").strip()
+                    tokens = [t for t in basis.lower().split() if t]
+                    if tokens:
+                        def kw_score(doc: str | None) -> float:
+                            if not isinstance(doc, str) or not doc:
+                                return 0.0
+                            text_l = doc.lower()
+                            return float(sum(1 for t in tokens if t in text_l))
+                        kw_scores = [kw_score(h.raw_content) for h in hits]
+                        max_kw = max(kw_scores) if kw_scores else 0.0
+                        def final_score(h: SearchHit, idx: int) -> float:
+                            sim = float(h.similarity_score)
+                            kw = (kw_scores[idx] / max_kw) if max_kw > 0 else 0.0
+                            return float(alpha) * sim + float(beta) * kw + float(gamma) * 0.0
+                        scored = [(final_score(h, i), h) for i, h in enumerate(hits)]
+                        scored.sort(key=lambda x: x[0], reverse=True)
+                        hits = [SearchHit(id=h.id, similarity_score=s, metadata=h.metadata, raw_content=h.raw_content) for s, h in scored]
+                data_hits = hits[: int(req.top_k)]
+    except Exception:
+        data_hits = []
+    vectors_total = None
+    try:
+        cfg_stats = load_config_from_file(_default_config_path())
+        client_stats = create_async_client(cfg_stats)
+        st = await client_stats.stats()
+        vectors_total = int(st.vectors)
+    except VectorDBError:
+        vectors_total = None
+
+    elapsed_ms = int((time.time() - start) * 1000)
+    resp = SearchResponse(
+        code=0,
+        message="未实现",
+        data={
+            "hits": data_hits,
+            "affected": len(data_hits),
+            "top_k": req.top_k,
+            "candidate_k": candidate_k,
+            "alpha": alpha,
+            "beta": beta,
+            "gamma": gamma,
+            "vectors_total": vectors_total,
+            "query_text": req.query_text,
+            "metadata_filter": req.metadata_filter,
+            "keyword_filter": req.keyword_filter,
+            "search_params": req.search_params,
+        },
+        trace_id=trace_id,
+        elapsed_ms=elapsed_ms,
+        attempts=1,
+    )
+    logger.info(
+        "search_async",
+        extra={
+            "event": "search_async",
+            "trace_id": trace_id,
+            "elapsed_ms": elapsed_ms,
+            "code": resp.code,
+            "top_k": req.top_k,
+        },
+    )
+    return resp
+
 @app.post("/upsert", response_model=UpsertResponse)
 def upsert(req: UpsertRequest) -> UpsertResponse:
     trace_id = str(uuid.uuid4())
     start = time.time()
-    # Skeleton: do not persist
+    code = 0
+    message = "未实现"
+    data = {"inserted": 0, "updated": 0, "failed": len(req.items)}
+    # Minimal wiring: try adapter.upsert with BaseAdapter validations; fallback to skeleton
+    try:
+        cfg = load_config_from_file(_default_config_path())
+        client = create_client(cfg)
+        records = [
+            VectorRecord(
+                id=item.id,
+                text=item.text,
+                vector=item.vector,
+                metadata=item.metadata,
+                version=item.version,
+                timestamp_ms=item.timestamp_ms,
+            )
+            for item in req.items
+        ]
+        try:
+            res = client.upsert(records)
+            data = {"inserted": res.inserted, "updated": res.updated, "failed": res.failed}
+        except DimensionMismatchError:
+            # Service-level error mapping per spec; keep data.failed as total items
+            code = 10001
+            message = "维度不匹配"
+        except (VectorDBError, NotImplementedError, ValueError):
+            # Keep skeleton defaults
+            pass
+    except VectorDBError:
+        # Keep skeleton defaults on factory/config errors
+        pass
     elapsed_ms = int((time.time() - start) * 1000)
     resp = UpsertResponse(
-        code=0,
-        message="未实现",
-        data={
-            "inserted": 0,
-            "updated": 0,
-            "failed": len(req.items),
-        },
+        code=code,
+        message=message,
+        data=data,
         trace_id=trace_id,
         elapsed_ms=elapsed_ms,
         attempts=1,
@@ -137,19 +463,87 @@ def upsert(req: UpsertRequest) -> UpsertResponse:
     return resp
 
 
+@app.post("/upsert/async", response_model=UpsertResponse)
+async def upsert_async(req: UpsertRequest) -> UpsertResponse:
+    trace_id = str(uuid.uuid4())
+    start = time.time()
+    code = 0
+    message = "未实现"
+    data = {"inserted": 0, "updated": 0, "failed": len(req.items)}
+    try:
+        cfg = load_config_from_file(_default_config_path())
+        client = create_async_client(cfg)
+        records = [
+            VectorRecord(
+                id=item.id,
+                text=item.text,
+                vector=item.vector,
+                metadata=item.metadata,
+                version=item.version,
+                timestamp_ms=item.timestamp_ms,
+            )
+            for item in req.items
+        ]
+        try:
+            res = await client.upsert(records)
+            data = {"inserted": res.inserted, "updated": res.updated, "failed": res.failed}
+        except DimensionMismatchError:
+            code = 10001
+            message = "维度不匹配"
+        except (VectorDBError, NotImplementedError, ValueError):
+            pass
+    except VectorDBError:
+        pass
+    elapsed_ms = int((time.time() - start) * 1000)
+    resp = UpsertResponse(
+        code=code,
+        message=message,
+        data=data,
+        trace_id=trace_id,
+        elapsed_ms=elapsed_ms,
+        attempts=1,
+    )
+    logger.info(
+        "upsert_async",
+        extra={
+            "event": "upsert_async",
+            "trace_id": trace_id,
+            "elapsed_ms": elapsed_ms,
+            "code": resp.code,
+            "items": len(req.items),
+        },
+    )
+    return resp
+
 @app.get("/stats", response_model=StatsResponse)
 def stats() -> StatsResponse:
     trace_id = str(uuid.uuid4())
     start = time.time()
+    # Try to return adapter stats; fallback to skeleton on any VectorDB error
+    code = 0
+    message = "未实现"
+    data: Dict[str, Any] = {
+        "vectors": 0,
+        "index_size_bytes": None,
+        "provider": "",
+    }
+    try:
+        cfg = load_config_from_file(_default_config_path())
+        client = create_client(cfg)
+        st = client.stats()
+        data = {
+            "vectors": st.vectors,
+            "index_size_bytes": st.index_size_bytes,
+            "provider": st.provider,
+        }
+    except VectorDBError:
+        # Keep defaults; service-level error mapping is out of scope here.
+        pass
     elapsed_ms = int((time.time() - start) * 1000)
     resp = StatsResponse(
-        code=0,
-        message="未实现",
-        data={
-            "vectors": 0,
-            "index_size_bytes": None,
-            "provider": "",
-        },
+        code=code,
+        message=message,
+        data=data,
         trace_id=trace_id,
         elapsed_ms=elapsed_ms,
         attempts=1,
@@ -166,11 +560,70 @@ def stats() -> StatsResponse:
     return resp
 
 
+@app.get("/stats/async", response_model=StatsResponse)
+async def stats_async() -> StatsResponse:
+    trace_id = str(uuid.uuid4())
+    start = time.time()
+    code = 0
+    message = "未实现"
+    data: Dict[str, Any] = {
+        "vectors": 0,
+        "index_size_bytes": None,
+        "provider": "",
+    }
+    try:
+        cfg = load_config_from_file(_default_config_path())
+        client = create_async_client(cfg)
+        st = await client.stats()
+        data = {
+            "vectors": st.vectors,
+            "index_size_bytes": st.index_size_bytes,
+            "provider": st.provider,
+        }
+    except VectorDBError:
+        pass
+    elapsed_ms = int((time.time() - start) * 1000)
+    resp = StatsResponse(
+        code=code,
+        message=message,
+        data=data,
+        trace_id=trace_id,
+        elapsed_ms=elapsed_ms,
+        attempts=1,
+    )
+    logger.info(
+        "stats_async",
+        extra={
+            "event": "stats_async",
+            "trace_id": trace_id,
+            "elapsed_ms": elapsed_ms,
+            "code": resp.code,
+        },
+    )
+    return resp
+
 @app.post("/delete", response_model=DeleteResponse)
 def delete(req: DeleteRequest) -> DeleteResponse:
     trace_id = str(uuid.uuid4())
     start = time.time()
     deleted = 0
+    # Minimal wiring: attempt adapter delete; fallback to skeleton defaults
+    try:
+        cfg = load_config_from_file(_default_config_path())
+        client = create_client(cfg)
+        if req.ids is not None:
+            try:
+                deleted = int(client.delete(req.ids))
+            except (VectorDBError, NotImplementedError, ValueError):
+                deleted = 0
+        elif req.metadata_filter is not None:
+            try:
+                deleted = int(client.delete_by_filter(req.metadata_filter))
+            except (VectorDBError, NotImplementedError, ValueError):
+                deleted = 0
+    except VectorDBError:
+        # Keep default deleted=0 on configuration/provider errors
+        pass
     elapsed_ms = int((time.time() - start) * 1000)
     resp = DeleteResponse(
         code=0,
@@ -188,16 +641,72 @@ def delete(req: DeleteRequest) -> DeleteResponse:
             "elapsed_ms": elapsed_ms,
             "code": resp.code,
             "deleted": deleted,
+            "has_ids": req.ids is not None,
+            "has_filter": req.metadata_filter is not None,
         },
     )
     return resp
 
+
+@app.post("/delete/async", response_model=DeleteResponse)
+async def delete_async(req: DeleteRequest) -> DeleteResponse:
+    trace_id = str(uuid.uuid4())
+    start = time.time()
+    deleted = 0
+    try:
+        cfg = load_config_from_file(_default_config_path())
+        client = create_async_client(cfg)
+        if req.ids is not None:
+            try:
+                deleted = int(await client.delete(req.ids))
+            except (VectorDBError, NotImplementedError, ValueError):
+                deleted = 0
+        elif req.metadata_filter is not None:
+            try:
+                deleted = int(await client.delete_by_filter(req.metadata_filter))
+            except (VectorDBError, NotImplementedError, ValueError):
+                deleted = 0
+    except VectorDBError:
+        pass
+    elapsed_ms = int((time.time() - start) * 1000)
+    resp = DeleteResponse(
+        code=0,
+        message="未实现",
+        data={"deleted": deleted},
+        trace_id=trace_id,
+        elapsed_ms=elapsed_ms,
+        attempts=1,
+    )
+    logger.info(
+        "delete_async",
+        extra={
+            "event": "delete_async",
+            "trace_id": trace_id,
+            "elapsed_ms": elapsed_ms,
+            "code": resp.code,
+            "deleted": deleted,
+            "has_ids": req.ids is not None,
+            "has_filter": req.metadata_filter is not None,
+        },
+    )
+    return resp
 
 @app.post("/ttl/cleanup", response_model=DeleteResponse)
 def ttl_cleanup() -> DeleteResponse:
     trace_id = str(uuid.uuid4())
     start = time.time()
     deleted = 0
+    # Minimal wiring: try adapter.ttl_cleanup; fallback to skeleton defaults
+    try:
+        cfg = load_config_from_file(_default_config_path())
+        client = create_client(cfg)
+        try:
+            deleted = int(client.ttl_cleanup())
+        except (VectorDBError, NotImplementedError, ValueError):
+            deleted = 0
+    except VectorDBError:
+        # Keep default deleted=0 on configuration/provider errors
+        pass
     elapsed_ms = int((time.time() - start) * 1000)
     resp = DeleteResponse(
         code=0,
@@ -220,15 +729,59 @@ def ttl_cleanup() -> DeleteResponse:
     return resp
 
 
+@app.post("/ttl/cleanup/async", response_model=DeleteResponse)
+async def ttl_cleanup_async() -> DeleteResponse:
+    trace_id = str(uuid.uuid4())
+    start = time.time()
+    deleted = 0
+    try:
+        cfg = load_config_from_file(_default_config_path())
+        client = create_async_client(cfg)
+        try:
+            deleted = int(await client.ttl_cleanup())
+        except (VectorDBError, NotImplementedError, ValueError):
+            deleted = 0
+    except VectorDBError:
+        pass
+    elapsed_ms = int((time.time() - start) * 1000)
+    resp = DeleteResponse(
+        code=0,
+        message="未实现",
+        data={"deleted": int(deleted)},
+        trace_id=trace_id,
+        elapsed_ms=elapsed_ms,
+        attempts=1,
+    )
+    logger.info(
+        "ttl_cleanup_async",
+        extra={
+            "event": "ttl_cleanup_async",
+            "trace_id": trace_id,
+            "elapsed_ms": elapsed_ms,
+            "code": resp.code,
+            "deleted": deleted,
+        },
+    )
+    return resp
+
 @app.post("/index/create", response_model=IndexOpResponse)
 def index_create() -> IndexOpResponse:
     trace_id = str(uuid.uuid4())
     start = time.time()
+    data: Dict[str, Any] = {"created": False}
+    try:
+        cfg = load_config_from_file(_default_config_path())
+        data.update({
+            "provider": cfg.provider,
+            "index_name": cfg.index_name,
+        })
+    except Exception:
+        pass
     elapsed_ms = int((time.time() - start) * 1000)
     resp = IndexOpResponse(
         code=0,
         message="未实现",
-        data={"created": False},
+        data=data,
         trace_id=trace_id,
         elapsed_ms=elapsed_ms,
         attempts=1,
@@ -245,15 +798,57 @@ def index_create() -> IndexOpResponse:
     return resp
 
 
-@app.post("/index/drop", response_model=IndexOpResponse)
-def index_drop() -> IndexOpResponse:
+@app.post("/index/create/async", response_model=IndexOpResponse)
+async def index_create_async() -> IndexOpResponse:
     trace_id = str(uuid.uuid4())
     start = time.time()
+    data: Dict[str, Any] = {"created": False}
+    try:
+        cfg = load_config_from_file(_default_config_path())
+        data.update({
+            "provider": cfg.provider,
+            "index_name": cfg.index_name,
+        })
+    except Exception:
+        pass
     elapsed_ms = int((time.time() - start) * 1000)
     resp = IndexOpResponse(
         code=0,
         message="未实现",
-        data={"dropped": False},
+        data=data,
+        trace_id=trace_id,
+        elapsed_ms=elapsed_ms,
+        attempts=1,
+    )
+    logger.info(
+        "index_create_async",
+        extra={
+            "event": "index_create_async",
+            "trace_id": trace_id,
+            "elapsed_ms": elapsed_ms,
+            "code": resp.code,
+        },
+    )
+    return resp
+
+@app.post("/index/drop", response_model=IndexOpResponse)
+def index_drop() -> IndexOpResponse:
+    trace_id = str(uuid.uuid4())
+    start = time.time()
+    data: Dict[str, Any] = {"dropped": False}
+    try:
+        cfg = load_config_from_file(_default_config_path())
+        data.update({
+            "provider": cfg.provider,
+            "index_name": cfg.index_name,
+        })
+    except Exception:
+        pass
+    elapsed_ms = int((time.time() - start) * 1000)
+    resp = IndexOpResponse(
+        code=0,
+        message="未实现",
+        data=data,
         trace_id=trace_id,
         elapsed_ms=elapsed_ms,
         attempts=1,
@@ -270,15 +865,57 @@ def index_drop() -> IndexOpResponse:
     return resp
 
 
-@app.post("/index/optimize", response_model=IndexOpResponse)
-def index_optimize() -> IndexOpResponse:
+@app.post("/index/drop/async", response_model=IndexOpResponse)
+async def index_drop_async() -> IndexOpResponse:
     trace_id = str(uuid.uuid4())
     start = time.time()
+    data: Dict[str, Any] = {"dropped": False}
+    try:
+        cfg = load_config_from_file(_default_config_path())
+        data.update({
+            "provider": cfg.provider,
+            "index_name": cfg.index_name,
+        })
+    except Exception:
+        pass
     elapsed_ms = int((time.time() - start) * 1000)
     resp = IndexOpResponse(
         code=0,
         message="未实现",
-        data={"optimized": False},
+        data=data,
+        trace_id=trace_id,
+        elapsed_ms=elapsed_ms,
+        attempts=1,
+    )
+    logger.info(
+        "index_drop_async",
+        extra={
+            "event": "index_drop_async",
+            "trace_id": trace_id,
+            "elapsed_ms": elapsed_ms,
+            "code": resp.code,
+        },
+    )
+    return resp
+
+@app.post("/index/optimize", response_model=IndexOpResponse)
+def index_optimize() -> IndexOpResponse:
+    trace_id = str(uuid.uuid4())
+    start = time.time()
+    data: Dict[str, Any] = {"optimized": False}
+    try:
+        cfg = load_config_from_file(_default_config_path())
+        data.update({
+            "provider": cfg.provider,
+            "index_name": cfg.index_name,
+        })
+    except Exception:
+        pass
+    elapsed_ms = int((time.time() - start) * 1000)
+    resp = IndexOpResponse(
+        code=0,
+        message="未实现",
+        data=data,
         trace_id=trace_id,
         elapsed_ms=elapsed_ms,
         attempts=1,
@@ -294,4 +931,37 @@ def index_optimize() -> IndexOpResponse:
     )
     return resp
 
+
+@app.post("/index/optimize/async", response_model=IndexOpResponse)
+async def index_optimize_async() -> IndexOpResponse:
+    trace_id = str(uuid.uuid4())
+    start = time.time()
+    data: Dict[str, Any] = {"optimized": False}
+    try:
+        cfg = load_config_from_file(_default_config_path())
+        data.update({
+            "provider": cfg.provider,
+            "index_name": cfg.index_name,
+        })
+    except Exception:
+        pass
+    elapsed_ms = int((time.time() - start) * 1000)
+    resp = IndexOpResponse(
+        code=0,
+        message="未实现",
+        data=data,
+        trace_id=trace_id,
+        elapsed_ms=elapsed_ms,
+        attempts=1,
+    )
+    logger.info(
+        "index_optimize_async",
+        extra={
+            "event": "index_optimize_async",
+            "trace_id": trace_id,
+            "elapsed_ms": elapsed_ms,
+            "code": resp.code,
+        },
+    )
+    return resp
 

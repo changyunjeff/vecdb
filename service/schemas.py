@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from typing import Any, Dict, List, Optional
 
-from pydantic import BaseModel
+from pydantic import BaseModel, model_validator
 
 
 class InitializeRequest(BaseModel):
@@ -25,6 +25,23 @@ class SearchRequest(BaseModel):
     metadata_filter: Optional[Dict[str, Any]] = None
     keyword_filter: Optional[str] = None
     search_params: Optional[Dict[str, Any]] = None
+
+    # 至少提供其一：query_text 或 query_vector（允许同时提供）
+    @model_validator(mode="after")
+    def _validate_at_least_one(self) -> "SearchRequest":
+        if self.query_text is None and self.query_vector is None:
+            raise ValueError("at least one of 'query_text' or 'query_vector' must be provided")
+        return self
+
+    # top_k 必须为正整数
+    @model_validator(mode="after")
+    def _validate_top_k_positive(self) -> "SearchRequest":
+        try:
+            if int(self.top_k) < 1:
+                raise ValueError("top_k must be >= 1")
+        except Exception as exc:  # noqa: BLE001
+            raise ValueError("top_k must be an integer >= 1") from exc
+        return self
 
 
 class SearchHit(BaseModel):

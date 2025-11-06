@@ -12,3 +12,4 @@ bench/
 /scripts
 /.cursor/
 chroma-data/
+.pytest_cache/

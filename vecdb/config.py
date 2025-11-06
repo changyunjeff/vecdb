@@ -4,7 +4,7 @@ import json
 import os
 from typing import Any, Dict, Literal, Optional
 
-from pydantic import BaseModel, ValidationError
+from pydantic import BaseModel, ValidationError, field_validator
 
 from .errors import ConfigError
 
@@ -65,9 +65,36 @@ class VectorDBConfig(BaseModel):
     embedding: Optional[EmbeddingConfig] = None
     retry_config: Optional[RetryConfig] = None
     ttl: Optional[TTLConfig] = None
+    # 检索相关可选参数（与《概要》5.2/附录 C 对齐）：例如 {"candidate_k": 200}
+    search: Dict[str, Any] = {}
 
     # 预留扩展，便于向下兼容
     extras: Dict[str, Any] = {}
+
+    # --- validators ---
+    @field_validator("index_name")
+    @classmethod
+    def _validate_index_name(cls, value: str) -> str:
+        """Ensure index_name is non-empty after trimming whitespace.
+
+        Parameters
+        ----------
+        value: str
+            The index name to validate.
+
+        Returns
+        -------
+        str
+            The original value if valid.
+
+        Raises
+        ------
+        ValueError
+            If the value is empty after stripping whitespace.
+        """
+        if isinstance(value, str) and value.strip() == "":
+            raise ValueError("index_name must be a non-empty string")
+        return value
 
 
 def config_from_dict(config_data: Dict[str, Any]) -> VectorDBConfig:

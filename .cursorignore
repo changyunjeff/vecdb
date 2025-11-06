@@ -2,3 +2,5 @@
 __pycache__/
 dist/
 chroma-data/
+.pytest_cache/
+.cursor/

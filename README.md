@@ -28,6 +28,56 @@ python -m vecdb.cli search --query "hello"
 # 打开 /healthz 可见健康检查；其余路由返回“未实现”。
 ```
 
+### HTTP 异步端点示例（/index/*/async）
+以下示例基于本骨架返回占位响应，方便联调与接口对齐。
+
+```bash
+# 启动服务（另一个终端）
+uvicorn service.http_app:app --reload
+
+# 创建索引（异步占位）
+curl -s -X POST "http://127.0.0.1:8000/index/create/async" | jq .
+
+# 删除索引（异步占位）
+curl -s -X POST "http://127.0.0.1:8000/index/drop/async" | jq .
+
+# 优化索引（异步占位）
+curl -s -X POST "http://127.0.0.1:8000/index/optimize/async" | jq .
+
+# 典型返回结构（示例）
+# {
+#   "code": 0,
+#   "message": "未实现",
+#   "data": { "created": false | "dropped": false | "optimized": false, "provider": "...", "index_name": "..." },
+#   "trace_id": "...",
+#   "elapsed_ms": 1,
+#   "attempts": 1
+# }
+```
+
+### CLI 搜索参数示例（alpha/beta/gamma）
+CLI `search` 支持通过 `--params` 覆盖混合搜索权重，并遵循“请求 > 环境变量/配置 > 默认”的优先级（默认：alpha=0.7, beta=0.3, gamma=0.0）。
+
+```bash
+# 方式一：通过 --params（JSON）传入
+python -m vecdb.cli search \
+  --top-k 5 \
+  --params '{"alpha":0.6, "beta":0.3, "gamma":0.1}'
+
+# 方式二：通过环境变量覆盖（若 --params 未提供对应项时生效）
+# Windows PowerShell
+$env:VECDB_SEARCH_ALPHA = "0.6"
+$env:VECDB_SEARCH_BETA  = "0.3"
+$env:VECDB_SEARCH_GAMMA = "0.1"
+python -m vecdb.cli search --top-k 5
+
+# macOS/Linux Bash
+export VECDB_SEARCH_ALPHA=0.6
+export VECDB_SEARCH_BETA=0.3
+export VECDB_SEARCH_GAMMA=0.1
+python -m vecdb.cli search --top-k 5
+```
+
 示例配置文件：`examples/config.yaml`（此阶段仅示例，功能未实现）
 
 ```yaml

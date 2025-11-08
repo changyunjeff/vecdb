@@ -6,11 +6,6 @@ build/
 vecdb.egg-info/
 logs/
 data/
-examples/
-tests/
-/docs
-bench/
-/scripts
 /.cursor/
 chroma-data/
 .pytest_cache/

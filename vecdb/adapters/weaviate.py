@@ -531,6 +531,11 @@ class WeaviateAdapter(BaseAdapter):
                     props: Dict[str, Any] = {}
                     if r.metadata:
                         props.update(r.metadata if allow_nested else utils.flatten_metadata(r.metadata))
+                    if r.version is not None:
+                        try:
+                            props.setdefault("vector_version", int(r.version))
+                        except Exception:
+                            props["vector_version"] = r.version
                     if r.text is not None:
                         props.setdefault("text", r.text)
                     vec = list(r.vector) if r.vector is not None else None
@@ -578,6 +583,11 @@ class WeaviateAdapter(BaseAdapter):
                     props: Dict[str, Any] = {}
                     if r.metadata:
                         props.update(r.metadata if allow_nested else utils.flatten_metadata(r.metadata))
+                    if r.version is not None:
+                        try:
+                            props.setdefault("vector_version", int(r.version))
+                        except Exception:
+                            props["vector_version"] = r.version
                     if r.text is not None:
                         props.setdefault("text", r.text)
                     vec = list(r.vector) if r.vector is not None else None
@@ -678,6 +688,11 @@ class WeaviateAdapter(BaseAdapter):
                 for idx, (i, t) in enumerate(zip(ids, texts)):
                     md = dict(metas.pop(0) if metas else {})
                     md = md if allow_nested else utils.flatten_metadata(md)
+                    if version is not None:
+                        try:
+                            md.setdefault("vector_version", int(version))
+                        except Exception:
+                            md["vector_version"] = version
                     md.setdefault("text", t)
                     oid = self._normalize_id(i)
                     vec = None
@@ -716,6 +731,11 @@ class WeaviateAdapter(BaseAdapter):
                 for idx, (i, t) in enumerate(zip(ids, texts)):
                     md = dict(metas.pop(0) if metas else {})
                     md = md if allow_nested else utils.flatten_metadata(md)
+                    if version is not None:
+                        try:
+                            md.setdefault("vector_version", int(version))
+                        except Exception:
+                            md["vector_version"] = version
                     md.setdefault("text", t)
                     oid = self._normalize_id(i)
                     vec = None
@@ -1094,7 +1114,8 @@ class WeaviateAdapter(BaseAdapter):
                                         d = float(dist)
                                         if d < 0.0:
                                             d = 0.0
-                                        sim = 1.0 / (1.0 + d)
+                                        # v4 metadata.distance → similarity = 1 - distance
+                                        sim = 1.0 - d
                                     except Exception:
                                         sim = 0.0
                                 elif certainty is not None:
@@ -1319,7 +1340,8 @@ class WeaviateAdapter(BaseAdapter):
                                 d = float(dist)
                                 if d < 0.0:
                                     d = 0.0
-                                sim = 1.0 / (1.0 + d)
+                                # v4 metadata.distance → similarity = 1 - distance
+                                sim = 1.0 - d
                             except Exception:
                                 sim = 0.0
                         elif certainty is not None:

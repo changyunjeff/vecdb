@@ -13,6 +13,8 @@ from ..interfaces import (
     UpsertResult,
     Stats,
 )
+from ..embeddings.provider import create_embedding_provider
+from ..utils import get_logger, chunk_texts_for_upsert
 
 
 class ChromaAdapter(BaseAdapter):
@@ -127,10 +129,11 @@ class ChromaAdapter(BaseAdapter):
         super()._validate_upsert_records(records)
         col = self._ensure_collection()
         from time import time
+        import inspect
         start = time()
         ids: List[str] = []
         documents: List[str] = []
-        embeddings: List[List[float]] = []
+        embeddings_from_records: List[Optional[List[float]]] = []
         metadatas: List[Dict[str, Any]] = []
 
         # Collect parallel lists. Chroma accepts None for documents/embeddings if not provided.
@@ -138,16 +141,66 @@ class ChromaAdapter(BaseAdapter):
             ids.append(r.id)
             if r.text is not None:
                 documents.append(r.text)
+            # Keep place-aligned embeddings; may be filled by record vector or later by provider
             if r.vector is not None:
-                embeddings.append(list(r.vector))
+                embeddings_from_records.append(list(r.vector))
+            else:
+                embeddings_from_records.append(None)
             metadatas.append(r.metadata or {})
+
+        # Attempt auto-embedding for records that have text but no vector when provider is configured
+        provider = create_embedding_provider(self._config)
+        if provider is not None:
+            # Determine indices needing embeddings
+            texts_to_embed: List[str] = []
+            embed_indices: List[int] = []
+            for idx, r in enumerate(records):
+                if embeddings_from_records[idx] is None and r.text is not None:
+                    texts_to_embed.append(r.text)
+                    embed_indices.append(idx)
+            if texts_to_embed:
+                embeds = provider.encode_texts(texts_to_embed)
+                # Dimension enforcement when configured
+                expected = self._get_expected_dimension()
+                if expected is not None and embeds and len(embeds[0]) != int(expected):
+                    from ..errors import DimensionMismatchError
+                    raise DimensionMismatchError(
+                        f"embedding dimension {len(embeds[0])} != expected {expected}"
+                    )
+                # Fill embeddings for corresponding indices
+                for local_i, global_i in enumerate(embed_indices):
+                    embeddings_from_records[global_i] = list(embeds[local_i])
+
+        # Prepare final call args: pass embeddings only if we have a full list (no Nones)
+        have_full_embeddings = all(e is not None for e in embeddings_from_records) and len(embeddings_from_records) == len(ids)
+        final_embeddings: Optional[List[List[float]]] = None
+        if have_full_embeddings:
+            # type: ignore[assignment]
+            final_embeddings = [list(e) for e in embeddings_from_records if e is not None]
 
         # Normalize empty lists to None to avoid SDK argument mismatch
         docs_arg = documents if any(documents) else None
-        embeds_arg = embeddings if any(embeddings) else None
+        embeds_arg = final_embeddings if final_embeddings is not None else None
         metas_arg = metadatas if any(metadatas) else None
 
-        col.upsert(ids=ids, documents=docs_arg, embeddings=embeds_arg, metadatas=metas_arg)
+        # Some Chroma versions require explicit 'embeddings' kw; detect safely and fallback
+        upsert_fn = getattr(col, "upsert")
+        sig = None
+        try:
+            sig = inspect.signature(upsert_fn)
+        except Exception:
+            sig = None
+        if embeds_arg is not None and sig is not None and any(p.name == "embeddings" for p in sig.parameters.values()):
+            col.upsert(ids=ids, documents=docs_arg, embeddings=embeds_arg, metadatas=metas_arg)
+        else:
+            # Best-effort: attempt with embeddings; if it fails (due to version), retry without embeddings
+            if embeds_arg is not None:
+                try:
+                    col.upsert(ids=ids, documents=docs_arg, embeddings=embeds_arg, metadatas=metas_arg)  # type: ignore[call-arg]
+                except Exception:
+                    col.upsert(ids=ids, documents=docs_arg, metadatas=metas_arg)
+            else:
+                col.upsert(ids=ids, documents=docs_arg, metadatas=metas_arg)
         elapsed_ms = int((time() - start) * 1000)
         return UpsertResult(inserted=len(records), updated=0, failed=0, elapsed_ms=elapsed_ms)
 
@@ -159,11 +212,46 @@ class ChromaAdapter(BaseAdapter):
         version: Optional[int] = None,
     ) -> UpsertResult:  # type: ignore[override]
         super()._validate_upsert_texts(ids, texts, metadata)
+        # Apply chunking expansion before proceeding
+        try:
+            ids, texts, metadata = chunk_texts_for_upsert(ids, texts, metadata, self._config)
+        except Exception:
+            # Do not fail hard on chunking errors; fall back to original
+            pass
         col = self._ensure_collection()
         from time import time
+        import inspect
+
         start = time()
+        provider = create_embedding_provider(self._config)
         metas_arg = metadata if metadata is not None else None
-        col.upsert(ids=ids, documents=texts, metadatas=metas_arg)
+        if provider is not None:
+            embeds = provider.encode_texts(texts)
+            expected = self._get_expected_dimension()
+            if expected is not None and embeds and len(embeds[0]) != int(expected):
+                from ..errors import DimensionMismatchError
+
+                raise DimensionMismatchError(
+                    f"embedding dimension {len(embeds[0])} != expected {expected}"
+                )
+            # Some Chroma versions require explicit 'embeddings' kw, others accept it; detect safely.
+            upsert_fn = getattr(col, "upsert")
+            sig = None
+            try:
+                sig = inspect.signature(upsert_fn)
+            except Exception:
+                sig = None
+            if sig is not None and any(p.name == "embeddings" for p in sig.parameters.values()):
+                col.upsert(ids=ids, documents=texts, embeddings=embeds, metadatas=metas_arg)
+            else:
+                # Best-effort: attempt with embeddings; if it fails, fall back without embeddings
+                try:
+                    col.upsert(ids=ids, documents=texts, embeddings=embeds, metadatas=metas_arg)  # type: ignore[call-arg]
+                except Exception:
+                    col.upsert(ids=ids, documents=texts, metadatas=metas_arg)
+        else:
+            # No embedding configured: store documents only (vector search requires embeddings)
+            col.upsert(ids=ids, documents=texts, metadatas=metas_arg)
         elapsed_ms = int((time() - start) * 1000)
         return UpsertResult(inserted=len(ids), updated=0, failed=0, elapsed_ms=elapsed_ms)
 
@@ -198,17 +286,65 @@ class ChromaAdapter(BaseAdapter):
     def search(self, query: SearchQuery) -> List[SearchResult]:  # type: ignore[override]
         if not isinstance(query, SearchQuery):
             raise ValueError("query must be a SearchQuery instance")
-        # At this stage, support only vector-based queries to avoid coupling an embedder here.
-        if query.query_vector is None and query.query_text is not None:
-            raise NotImplementedError("text search requires an embedding provider (not wired yet)")
-        if query.query_vector is None:
+        # Vector-first, with optional local embedding when only text is provided.
+        logger = get_logger(__name__)
+        from time import time
+
+        start = time()
+        has_vec = query.query_vector is not None
+        has_text = isinstance(query.query_text, str) and bool((query.query_text or "").strip())
+
+        # If no query_vector but we have text, attempt to obtain a local embedding via provider.
+        final_vector: Optional[List[float]] = None
+        if query.query_vector is not None:
+            final_vector = list(query.query_vector)
+        elif has_text:
+            try:
+                provider = create_embedding_provider(self._config)
+            except Exception:
+                provider = None
+            if provider is not None:
+                try:
+                    embeds = provider.encode_texts([str(query.query_text)])
+                    if embeds and isinstance(embeds[0], list):
+                        expected = self._get_expected_dimension()
+                        if expected is not None and len(embeds[0]) != int(expected):
+                            from ..errors import DimensionMismatchError
+
+                            raise DimensionMismatchError(
+                                f"embedding dimension {len(embeds[0])} != expected {expected}"
+                            )
+                        final_vector = list(embeds[0])
+                except Exception:
+                    final_vector = None
+
+        if final_vector is None:
+            # early return with structured log
+            elapsed_ms = int((time() - start) * 1000)
+            try:
+                logger.info(
+                    "search",
+                    extra={
+                        "event": "search",
+                        "provider": "chroma",
+                        "index": self._collection_name,
+                        "has_vector": has_vec,
+                        "has_text": has_text,
+                        "top_k": int(query.top_k),
+                        "filter_present": isinstance(query.metadata_filter, dict),
+                        "elapsed_ms": elapsed_ms,
+                        "result_count": 0,
+                    },
+                )
+            except Exception:
+                pass
             return []
         col = self._ensure_collection()
         include = ["distances", "metadatas", "documents"]
         where = None
         if isinstance(query.metadata_filter, dict):
             where = utils.map_filter_dsl(str(self._config.provider), query.metadata_filter)
-        res = col.query(query_embeddings=[list(query.query_vector)], n_results=int(query.top_k), where=where, include=include)
+        res = col.query(query_embeddings=[list(final_vector)], n_results=int(query.top_k), where=where, include=include)
         ids = (res.get("ids") or [[]])[0]
         dists = (res.get("distances") or [[]])[0]
         metas = (res.get("metadatas") or [[]])[0]
@@ -218,13 +354,33 @@ class ChromaAdapter(BaseAdapter):
         for i, id_ in enumerate(ids):
             try:
                 dist = float(dists[i]) if i < len(dists) else 0.0
-                # Convert distance to similarity (approx) for cosine
-                sim = 1.0 - dist
+                # Inverse mapping: monotonic decreasing, bounded (0,1]
+                if dist < 0.0:
+                    dist = 0.0
+                sim = 1.0 / (1.0 + dist)
             except Exception:
                 sim = 0.0
             meta = metas[i] if i < len(metas) and isinstance(metas[i], dict) else {}
             doc = docs[i] if i < len(docs) and isinstance(docs[i], str) else None
             hits.append(SearchResult(id=str(id_), similarity_score=float(sim), metadata=meta, raw_content=doc))
+        try:
+            elapsed_ms = int((time() - start) * 1000)
+            logger.info(
+                "search",
+                extra={
+                    "event": "search",
+                    "provider": "chroma",
+                    "index": self._collection_name,
+                    "has_vector": has_vec,
+                    "has_text": has_text,
+                    "top_k": int(query.top_k),
+                    "filter_present": isinstance(query.metadata_filter, dict),
+                    "elapsed_ms": elapsed_ms,
+                    "result_count": len(hits),
+                },
+            )
+        except Exception:
+            pass
         return hits
 
     def ttl_cleanup(self) -> int:  # type: ignore[override]

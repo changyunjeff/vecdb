@@ -4,7 +4,7 @@ import json
 import os
 from typing import Any, Dict, Literal, Optional
 
-from pydantic import BaseModel, ValidationError, field_validator
+from pydantic import BaseModel, ValidationError, field_validator, model_validator
 
 from .errors import ConfigError
 
@@ -39,6 +39,59 @@ class TTLConfig(BaseModel):
     field: str = "expire_at_ts"
 
 
+class ChunkingConfig(BaseModel):
+    """文本分块配置。
+
+    参数与校验遵循《概要与架构设计.md》7.2：
+    - 当同时提供 overlap_tokens 与 overlap_ratio 时，以 overlap_tokens 为准；
+    - 约束：enabled 为真时，必须满足 chunk_size_tokens > overlap_tokens（若提供）；
+      overlap_ratio（若提供）需在 (0, 1) 开区间内。
+    """
+
+    enabled: bool = False
+    chunk_size_tokens: int = 256
+    overlap_tokens: Optional[int] = None
+    overlap_ratio: Optional[float] = None
+    prefer_sentence_boundary: bool = True
+    tokenizer: Literal["auto", "sbert", "jieba", "whitespace"] = "auto"
+    max_doc_tokens: Optional[int] = 16000
+
+    @field_validator("chunk_size_tokens")
+    @classmethod
+    def _validate_chunk_size(cls, v: int) -> int:
+        if int(v) <= 0:
+            raise ValueError("chunk_size_tokens must be > 0")
+        return int(v)
+
+    @field_validator("overlap_tokens")
+    @classmethod
+    def _validate_overlap_tokens(cls, v: Optional[int]) -> Optional[int]:
+        if v is None:
+            return None
+        if int(v) < 0:
+            raise ValueError("overlap_tokens must be >= 0 when provided")
+        return int(v)
+
+    @field_validator("overlap_ratio")
+    @classmethod
+    def _validate_overlap_ratio(cls, v: Optional[float]) -> Optional[float]:
+        if v is None:
+            return None
+        fv = float(v)
+        if not (0.0 < fv < 1.0):
+            raise ValueError("overlap_ratio must be in (0, 1) when provided")
+        return fv
+
+    @field_validator("max_doc_tokens")
+    @classmethod
+    def _validate_max_doc_tokens(cls, v: Optional[int]) -> Optional[int]:
+        if v is None:
+            return None
+        if int(v) <= 0:
+            raise ValueError("max_doc_tokens must be > 0 when provided")
+        return int(v)
+
+
 class VectorDBConfig(BaseModel):
     """统一配置模型（最小草案）。
 
@@ -65,6 +118,7 @@ class VectorDBConfig(BaseModel):
     embedding: Optional[EmbeddingConfig] = None
     retry_config: Optional[RetryConfig] = None
     ttl: Optional[TTLConfig] = None
+    chunking: Optional[ChunkingConfig] = None
     # 检索相关可选参数（与《概要》5.2/附录 C 对齐）：例如 {"candidate_k": 200}
     search: Dict[str, Any] = {}
 
@@ -95,6 +149,45 @@ class VectorDBConfig(BaseModel):
         if isinstance(value, str) and value.strip() == "":
             raise ValueError("index_name must be a non-empty string")
         return value
+
+    @model_validator(mode="after")
+    def _validate_provider_specific(self) -> "VectorDBConfig":
+        """Cross-field validation for provider-specific constraints.
+
+        - Pinecone: index_name must match ^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?$
+          i.e., lowercase alphanumeric and hyphen only, not starting/ending with '-'
+        """
+        try:
+            provider = (self.provider or "").lower()
+            if provider == "pinecone":
+                import re
+
+                name = self.index_name or ""
+                pattern = r"^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?$"
+                if not re.match(pattern, name):
+                    raise ValueError(
+                        "For provider 'pinecone', index_name must consist of lowercase "
+                        "alphanumeric characters or '-' and cannot start or end with '-' "
+                        f"(got: '{name}')"
+                    )
+            # Chunking constraints
+            if self.chunking and self.chunking.enabled:
+                if self.chunking.overlap_tokens is not None:
+                    if self.chunking.overlap_tokens >= self.chunking.chunk_size_tokens:
+                        raise ValueError(
+                            "chunking.overlap_tokens must be < chunk_size_tokens when enabled"
+                        )
+                # ratio already validated to (0,1); no further cross-check required here
+                if self.chunking.max_doc_tokens is not None:
+                    if self.chunking.max_doc_tokens < self.chunking.chunk_size_tokens:
+                        # 允许等于或更大；当更小将导致无法分块，视为配置错误
+                        raise ValueError(
+                            "chunking.max_doc_tokens must be >= chunk_size_tokens when provided"
+                        )
+        except Exception:
+            # Re-raise as ValueError to be captured by Pydantic and turned into ConfigError upstream
+            raise
+        return self
 
 
 def config_from_dict(config_data: Dict[str, Any]) -> VectorDBConfig:
@@ -167,7 +260,29 @@ def load_config_from_env(prefix: str = "VECDB_") -> VectorDBConfig:
 
 
 def load_config_from_file(path: str) -> VectorDBConfig:
-    """从文件加载配置（最小实现：支持 .json；.yaml/.yml 需可选依赖）。"""
+    """从文件加载配置（支持 .json 与 .yaml/.yml），并在同目录优先加载 .env。
+
+    说明
+    ----
+    - 优先级遵循《规范》：ENV > YAML/JSON > 默认值。
+    - 为便于示例与本地开发，若存在与配置文件同目录的 `.env`，将在解析前使用
+      python-dotenv 加载该文件到进程环境（不覆盖已存在的环境变量）。
+      若同目录未找到，则尝试加载当前工作目录中的 `.env`（同样不覆盖）。
+    """
+    # Best-effort: load .env before reading file so providers can read API keys from ENV
+    try:
+        from dotenv import load_dotenv  # type: ignore
+
+        cfg_dir = os.path.dirname(os.path.abspath(path))
+        dotenv_path = os.path.join(cfg_dir, ".env")
+        if os.path.isfile(dotenv_path):
+            load_dotenv(dotenv_path, override=False)
+        else:
+            # Fallback to CWD .env without override
+            load_dotenv(override=False)
+    except Exception:
+        # Keep silent if dotenv is not available or errors occur; config loading should proceed.
+        pass
     if path.endswith(".json"):
         try:
             with open(path, "r", encoding="utf-8") as f:

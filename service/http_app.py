@@ -11,7 +11,7 @@ from vecdb import __version__
 from vecdb import load_config_from_file, create_client
 from vecdb.factory import create_async_client, _resolve_candidate_k, _resolve_alpha_beta_gamma
 from vecdb.embeddings.provider import create_text_embedder
-from vecdb.hybrid_search import Scorer, CandidateCache, make_query_key
+from vecdb.hybrid_search import Scorer, CandidateCache, make_query_key, KeywordIndex
 from vecdb.metrics import with_retry, with_timeout, async_with_retry, async_with_timeout
 from vecdb.errors import VectorDBError, DimensionMismatchError
 from vecdb.interfaces import VectorRecord
@@ -63,6 +63,48 @@ _CAND_CACHE = CandidateCache(
     max_entries=_env_int("VECDB_CAND_CACHE_MAX", 1024),
     ttl_seconds=_env_float("VECDB_CAND_CACHE_TTL", 30.0),
 )
+
+# ---- Keyword inverted index (process-local, optional) ----------------------
+def _env_enabled(name: str, default: bool = False) -> bool:
+    v = os.getenv(name) or os.getenv(name.lower())
+    if v is None:
+        return bool(default)
+    return str(v).strip() in {"1", "true", "yes", "on"}
+
+_KW_INDEX_ENABLED: bool = _env_enabled("VECDB_KEYWORD_INDEX", False)
+
+def _env_stopwords(name: str) -> set[str]:
+    """Parse comma/space separated stopwords list from ENV.
+
+    Returns a lowercase set; empty if unset/invalid.
+    """
+    v = os.getenv(name) or os.getenv(name.lower())
+    if not v:
+        return set()
+    parts = [p.strip().lower() for p in v.replace("\n", ",").replace("\t", ",").replace(" ", ",").split(",")]
+    return {p for p in parts if p}
+
+
+def _env_optional_int(name: str) -> int | None:
+    v = os.getenv(name) or os.getenv(name.lower())
+    if v is None:
+        return None
+    try:
+        val = int(v)
+        return val if val >= 0 else None
+    except Exception:
+        return None
+
+
+_KW_INDEX: KeywordIndex = KeywordIndex(
+    k1=_env_float("VECDB_KW_K1", 1.2),
+    b=_env_float("VECDB_KW_B", 0.75),
+    stopwords=_env_stopwords("VECDB_KW_STOPWORDS") or None,
+    max_docs=_env_optional_int("VECDB_KW_MAX_DOCS"),
+)
+
+# ---- Write path process-local counters ------------------------------------
+_INSERTS_SINCE_OPTIMIZE: int = 0
 
 
 @app.get("/healthz")
@@ -216,20 +258,18 @@ def search(req: SearchRequest) -> SearchResponse:
                 _timeout_ms = int(getattr(cfg_real, "timeout_ms", 10_000) or 10_000)
             except Exception:
                 _timeout_ms = 10_000
-            # Determine query vector: prefer explicit, else embed query_text if configured
-            qvec = req.query_vector
-            if qvec is None and req.query_text is not None:
-                embedder = create_text_embedder(cfg_real)
-                if embedder is not None:
-                    qvec = embedder.embed_one(req.query_text)
-            if qvec is not None:
-                from vecdb.interfaces import SearchQuery as _SQ  # local import
-                # Candidate cache lookup (pre-rerank)
-                model_name = getattr(getattr(cfg_real, "embedding", None), "model_name", None)
+            # Text-first decision: prefer server-side text search when supported; otherwise embed locally.
+            qvec = None
+            text = (req.query_text or "").strip() if req.query_text is not None else None
+            use_text_server = bool(text) and hasattr(cli_real, "supports_server_embedding") and cli_real.supports_server_embedding()
+            from vecdb.interfaces import SearchQuery as _SQ  # local import
+            model_name = getattr(getattr(cfg_real, "embedding", None), "model_name", None)
+            if use_text_server:
+                # Cache key uses text to separate from vector path
                 qkey = make_query_key(
                     model=model_name,
-                    query_text=None,
-                    query_vector=qvec,
+                    query_text=text,
+                    query_vector=None,
                     metadata_filter=req.metadata_filter,
                 )
                 cached_hits = _CAND_CACHE.get(qkey)
@@ -237,7 +277,7 @@ def search(req: SearchRequest) -> SearchResponse:
                     def _do_search() -> Any:
                         return cli_real.search(
                             _SQ(
-                                query_vector=qvec,
+                                query_text=text,
                                 top_k=int(candidate_k) if candidate_k is not None else int(req.top_k),
                                 metadata_filter=req.metadata_filter,
                                 keyword_filter=req.keyword_filter,
@@ -252,10 +292,48 @@ def search(req: SearchRequest) -> SearchResponse:
                         SearchHit(id=r.id, similarity_score=r.similarity_score, metadata=r.metadata, raw_content=r.raw_content)
                         for r in results
                     ]
-                    # Cache full candidate set (pre-rerank)
                     _CAND_CACHE.set(qkey, hits)
                 else:
                     hits = list(cached_hits)
+            else:
+                if text:
+                    embedder = create_text_embedder(cfg_real)
+                    if embedder is not None:
+                        qvec = embedder.embed_one(text)
+                elif req.query_vector is not None:
+                    qvec = req.query_vector
+                if qvec is not None:
+                    # Candidate cache lookup (pre-rerank)
+                    qkey = make_query_key(
+                        model=model_name,
+                        query_text=None,
+                        query_vector=qvec,
+                        metadata_filter=req.metadata_filter,
+                    )
+                    cached_hits = _CAND_CACHE.get(qkey)
+                    if cached_hits is None:
+                        def _do_search() -> Any:
+                            return cli_real.search(
+                                _SQ(
+                                    query_vector=qvec,
+                                    top_k=int(candidate_k) if candidate_k is not None else int(req.top_k),
+                                    metadata_filter=req.metadata_filter,
+                                    keyword_filter=req.keyword_filter,
+                                    search_params=req.search_params,
+                                )
+                            )
+                        _search_wrapped = with_timeout(timeout_ms=_timeout_ms)(
+                            with_retry(max_attempts=_max_attempts)(_do_search)
+                        )
+                        results = _search_wrapped()
+                        hits = [
+                            SearchHit(id=r.id, similarity_score=r.similarity_score, metadata=r.metadata, raw_content=r.raw_content)
+                            for r in results
+                        ]
+                        # Cache full candidate set (pre-rerank)
+                        _CAND_CACHE.set(qkey, hits)
+                    else:
+                        hits = list(cached_hits)
                 # Build candidates and optionally rerank using Scorer
                 # Only rerank when beta>0 and keyword basis is non-empty
                 try:
@@ -270,7 +348,11 @@ def search(req: SearchRequest) -> SearchResponse:
                             (h.id, float(h.similarity_score), h.raw_content, h.metadata)
                             for h in hits
                         ]
-                        reranked = scorer.rerank(candidates, keyword=basis)
+                        reranked = scorer.rerank(
+                            candidates,
+                            keyword=basis,
+                            kw_index=_KW_INDEX if _KW_INDEX_ENABLED else None,
+                        )
                         hits = [
                             SearchHit(id=i, similarity_score=s, metadata=m, raw_content=d)
                             for (i, s, m, d) in reranked
@@ -320,6 +402,10 @@ def search(req: SearchRequest) -> SearchResponse:
             "metadata_filter": req.metadata_filter,
             "keyword_filter": req.keyword_filter,
             "search_params": req.search_params,
+                "keyword_index": {
+                    "enabled": bool(_KW_INDEX_ENABLED),
+                    "docs": int(_KW_INDEX.size()) if _KW_INDEX_ENABLED else 0,
+                },
         },
         trace_id=trace_id,
         elapsed_ms=elapsed_ms,
@@ -404,19 +490,17 @@ async def search_async(req: SearchRequest) -> SearchResponse:
                 _timeout_ms = int(getattr(cfg_real, "timeout_ms", 10_000) or 10_000)
             except Exception:
                 _timeout_ms = 10_000
-            qvec = req.query_vector
-            if qvec is None and req.query_text is not None:
-                embedder = create_text_embedder(cfg_real)
-                if embedder is not None:
-                    qvec = embedder.embed_one(req.query_text)
-            if qvec is not None:
-                from vecdb.interfaces import SearchQuery as _SQ  # local import
-                # Candidate cache lookup (pre-rerank)
-                model_name = getattr(getattr(cfg_real, "embedding", None), "model_name", None)
+            # Text-first decision: prefer server-side text search when supported; otherwise embed locally.
+            qvec = None
+            text = (req.query_text or "").strip() if req.query_text is not None else None
+            use_text_server = bool(text) and hasattr(cli_real, "supports_server_embedding") and cli_real.supports_server_embedding()
+            from vecdb.interfaces import SearchQuery as _SQ  # local import
+            model_name = getattr(getattr(cfg_real, "embedding", None), "model_name", None)
+            if use_text_server:
                 qkey = make_query_key(
                     model=model_name,
-                    query_text=None,
-                    query_vector=qvec,
+                    query_text=text,
+                    query_vector=None,
                     metadata_filter=req.metadata_filter,
                 )
                 cached_hits = _CAND_CACHE.get(qkey)
@@ -424,7 +508,7 @@ async def search_async(req: SearchRequest) -> SearchResponse:
                     async def _do_search() -> Any:
                         return await cli_real.search(
                             _SQ(
-                                query_vector=qvec,
+                                query_text=text,
                                 top_k=int(candidate_k) if candidate_k is not None else int(req.top_k),
                                 metadata_filter=req.metadata_filter,
                                 keyword_filter=req.keyword_filter,
@@ -442,6 +526,44 @@ async def search_async(req: SearchRequest) -> SearchResponse:
                     _CAND_CACHE.set(qkey, hits)
                 else:
                     hits = list(cached_hits)
+            else:
+                if text:
+                    embedder = create_text_embedder(cfg_real)
+                    if embedder is not None:
+                        qvec = embedder.embed_one(text)
+                elif req.query_vector is not None:
+                    qvec = req.query_vector
+                if qvec is not None:
+                    # Candidate cache lookup (pre-rerank)
+                    qkey = make_query_key(
+                        model=model_name,
+                        query_text=None,
+                        query_vector=qvec,
+                        metadata_filter=req.metadata_filter,
+                    )
+                    cached_hits = _CAND_CACHE.get(qkey)
+                    if cached_hits is None:
+                        async def _do_search() -> Any:
+                            return await cli_real.search(
+                                _SQ(
+                                    query_vector=qvec,
+                                    top_k=int(candidate_k) if candidate_k is not None else int(req.top_k),
+                                    metadata_filter=req.metadata_filter,
+                                    keyword_filter=req.keyword_filter,
+                                    search_params=req.search_params,
+                                )
+                            )
+                        _search_wrapped = async_with_timeout(timeout_ms=_timeout_ms)(
+                            async_with_retry(max_attempts=_max_attempts)(_do_search)
+                        )
+                        results = await _search_wrapped()
+                        hits = [
+                            SearchHit(id=r.id, similarity_score=r.similarity_score, metadata=r.metadata, raw_content=r.raw_content)
+                            for r in results
+                        ]
+                        _CAND_CACHE.set(qkey, hits)
+                    else:
+                        hits = list(cached_hits)
                 try:
                     need_kw = float(beta) > 0.0
                 except Exception:
@@ -454,7 +576,11 @@ async def search_async(req: SearchRequest) -> SearchResponse:
                             (h.id, float(h.similarity_score), h.raw_content, h.metadata)
                             for h in hits
                         ]
-                        reranked = scorer.rerank(candidates, keyword=basis)
+                        reranked = scorer.rerank(
+                            candidates,
+                            keyword=basis,
+                            kw_index=_KW_INDEX if _KW_INDEX_ENABLED else None,
+                        )
                         hits = [
                             SearchHit(id=i, similarity_score=s, metadata=m, raw_content=d)
                             for (i, s, m, d) in reranked
@@ -501,6 +627,10 @@ async def search_async(req: SearchRequest) -> SearchResponse:
             "metadata_filter": req.metadata_filter,
             "keyword_filter": req.keyword_filter,
             "search_params": req.search_params,
+            "keyword_index": {
+                "enabled": bool(_KW_INDEX_ENABLED),
+                "docs": int(_KW_INDEX.size()) if _KW_INDEX_ENABLED else 0,
+            },
         },
         trace_id=trace_id,
         elapsed_ms=elapsed_ms,
@@ -529,6 +659,18 @@ def upsert(req: UpsertRequest) -> UpsertResponse:
     try:
         cfg = load_config_from_file(_default_config_path())
         client = create_client(cfg)
+        # Resolve write extras (batch and optimize threshold)
+        extras = getattr(cfg, "extras", {}) or {}
+        write_extras = extras.get("write", {}) or {}
+        try:
+            batch_size = int(write_extras.get("upsert_batch", 0) or 0)
+        except Exception:
+            batch_size = 0
+        try:
+            optimize_threshold = int(write_extras.get("optimize_index_threshold", 0) or 0)
+        except Exception:
+            optimize_threshold = 0
+
         records = [
             VectorRecord(
                 id=item.id,
@@ -541,8 +683,65 @@ def upsert(req: UpsertRequest) -> UpsertResponse:
             for item in req.items
         ]
         try:
-            res = client.upsert(records)
-            data = {"inserted": res.inserted, "updated": res.updated, "failed": res.failed}
+            # Batch upsert when configured
+            total_inserted = 0
+            total_updated = 0
+            total_failed = 0
+            if batch_size and batch_size > 0 and len(records) > batch_size:
+                batches = 0
+                for i in range(0, len(records), batch_size):
+                    part = records[i : i + batch_size]
+                    res = client.upsert(part)
+                    total_inserted += int(res.inserted)
+                    total_updated += int(res.updated)
+                    total_failed += int(res.failed)
+                    batches += 1
+                data = {"inserted": total_inserted, "updated": total_updated, "failed": total_failed}
+                try:
+                    logger.info("upsert_batch", extra={"event": "upsert_batch", "batches": int(batches), "batch_size": int(batch_size), "items": int(len(records))})
+                except Exception:
+                    pass
+            else:
+                res = client.upsert(records)
+                data = {"inserted": res.inserted, "updated": res.updated, "failed": res.failed}
+                total_inserted = int(res.inserted)
+                total_updated = int(res.updated)
+                total_failed = int(res.failed)
+
+            # Best-effort keyword index maintenance (process-local)
+            if _KW_INDEX_ENABLED and (int(total_inserted) + int(total_updated)) > 0:
+                try:
+                    for item in req.items:
+                        if item.text is not None and isinstance(item.id, str) and item.id:
+                            _KW_INDEX.add(item.id, item.text)
+                except Exception:
+                    # Do not affect response on index maintenance errors
+                    pass
+
+            # Threshold-triggered optimize_index (process-local counter)
+            if optimize_threshold and optimize_threshold > 0:
+                global _INSERTS_SINCE_OPTIMIZE
+                try:
+                    _INSERTS_SINCE_OPTIMIZE += int(total_inserted)
+                    if _INSERTS_SINCE_OPTIMIZE >= int(optimize_threshold):
+                        try:
+                            client.optimize_index()
+                        except Exception:
+                            pass
+                        _INSERTS_SINCE_OPTIMIZE = 0
+                        try:
+                            logger.info(
+                                "write_optimize",
+                                extra={
+                                    "event": "write_optimize",
+                                    "triggered": True,
+                                    "threshold": int(optimize_threshold),
+                                },
+                            )
+                        except Exception:
+                            pass
+                except Exception:
+                    _INSERTS_SINCE_OPTIMIZE = 0
         except DimensionMismatchError:
             # Service-level error mapping per spec; keep data.failed as total items
             code = 10001
@@ -585,6 +784,18 @@ async def upsert_async(req: UpsertRequest) -> UpsertResponse:
     try:
         cfg = load_config_from_file(_default_config_path())
         client = create_async_client(cfg)
+        # Resolve write extras
+        extras = getattr(cfg, "extras", {}) or {}
+        write_extras = extras.get("write", {}) or {}
+        try:
+            batch_size = int(write_extras.get("upsert_batch", 0) or 0)
+        except Exception:
+            batch_size = 0
+        try:
+            optimize_threshold = int(write_extras.get("optimize_index_threshold", 0) or 0)
+        except Exception:
+            optimize_threshold = 0
+
         records = [
             VectorRecord(
                 id=item.id,
@@ -597,8 +808,60 @@ async def upsert_async(req: UpsertRequest) -> UpsertResponse:
             for item in req.items
         ]
         try:
-            res = await client.upsert(records)
-            data = {"inserted": res.inserted, "updated": res.updated, "failed": res.failed}
+            total_inserted = 0
+            total_updated = 0
+            total_failed = 0
+            if batch_size and batch_size > 0 and len(records) > batch_size:
+                batches = 0
+                for i in range(0, len(records), batch_size):
+                    part = records[i : i + batch_size]
+                    res = await client.upsert(part)
+                    total_inserted += int(res.inserted)
+                    total_updated += int(res.updated)
+                    total_failed += int(res.failed)
+                    batches += 1
+                data = {"inserted": total_inserted, "updated": total_updated, "failed": total_failed}
+                try:
+                    logger.info("upsert_batch_async", extra={"event": "upsert_batch_async", "batches": int(batches), "batch_size": int(batch_size), "items": int(len(records))})
+                except Exception:
+                    pass
+            else:
+                res = await client.upsert(records)
+                data = {"inserted": res.inserted, "updated": res.updated, "failed": res.failed}
+                total_inserted = int(res.inserted)
+                total_updated = int(res.updated)
+                total_failed = int(res.failed)
+            if _KW_INDEX_ENABLED and (int(total_inserted) + int(total_updated)) > 0:
+                try:
+                    for item in req.items:
+                        if item.text is not None and isinstance(item.id, str) and item.id:
+                            _KW_INDEX.add(item.id, item.text)
+                except Exception:
+                    pass
+            # Threshold-triggered optimize_index (process-local counter)
+            if optimize_threshold and optimize_threshold > 0:
+                global _INSERTS_SINCE_OPTIMIZE
+                try:
+                    _INSERTS_SINCE_OPTIMIZE += int(total_inserted)
+                    if _INSERTS_SINCE_OPTIMIZE >= int(optimize_threshold):
+                        try:
+                            await client.optimize_index()
+                        except Exception:
+                            pass
+                        _INSERTS_SINCE_OPTIMIZE = 0
+                        try:
+                            logger.info(
+                                "write_optimize_async",
+                                extra={
+                                    "event": "write_optimize_async",
+                                    "triggered": True,
+                                    "threshold": int(optimize_threshold),
+                                },
+                            )
+                        except Exception:
+                            pass
+                except Exception:
+                    _INSERTS_SINCE_OPTIMIZE = 0
         except DimensionMismatchError:
             code = 10001
             message = "维度不匹配"
@@ -638,6 +901,10 @@ def stats() -> StatsResponse:
         "vectors": 0,
         "index_size_bytes": None,
         "provider": "",
+        "keyword_index": {
+            "enabled": bool(_KW_INDEX_ENABLED),
+            "docs": int(_KW_INDEX.size()) if _KW_INDEX_ENABLED else 0,
+        },
     }
     try:
         cfg = load_config_from_file(_default_config_path())
@@ -647,6 +914,10 @@ def stats() -> StatsResponse:
             "vectors": st.vectors,
             "index_size_bytes": st.index_size_bytes,
             "provider": st.provider,
+            "keyword_index": {
+                "enabled": bool(_KW_INDEX_ENABLED),
+                "docs": int(_KW_INDEX.size()) if _KW_INDEX_ENABLED else 0,
+            },
         }
     except VectorDBError:
         # Keep defaults; service-level error mapping is out of scope here.
@@ -682,6 +953,10 @@ async def stats_async() -> StatsResponse:
         "vectors": 0,
         "index_size_bytes": None,
         "provider": "",
+        "keyword_index": {
+            "enabled": bool(_KW_INDEX_ENABLED),
+            "docs": int(_KW_INDEX.size()) if _KW_INDEX_ENABLED else 0,
+        },
     }
     try:
         cfg = load_config_from_file(_default_config_path())
@@ -691,6 +966,10 @@ async def stats_async() -> StatsResponse:
             "vectors": st.vectors,
             "index_size_bytes": st.index_size_bytes,
             "provider": st.provider,
+            "keyword_index": {
+                "enabled": bool(_KW_INDEX_ENABLED),
+                "docs": int(_KW_INDEX.size()) if _KW_INDEX_ENABLED else 0,
+            },
         }
     except VectorDBError:
         pass
@@ -726,6 +1005,14 @@ def delete(req: DeleteRequest) -> DeleteResponse:
         if req.ids is not None:
             try:
                 deleted = int(client.delete(req.ids))
+                # Best-effort keyword index maintenance for id-based delete
+                if _KW_INDEX_ENABLED and deleted > 0:
+                    try:
+                        for _id in req.ids:
+                            if isinstance(_id, str) and _id:
+                                _KW_INDEX.remove(_id)
+                    except Exception:
+                        pass
             except (VectorDBError, NotImplementedError, ValueError):
                 deleted = 0
         elif req.metadata_filter is not None:
@@ -771,6 +1058,13 @@ async def delete_async(req: DeleteRequest) -> DeleteResponse:
         if req.ids is not None:
             try:
                 deleted = int(await client.delete(req.ids))
+                if _KW_INDEX_ENABLED and deleted > 0:
+                    try:
+                        for _id in req.ids:
+                            if isinstance(_id, str) and _id:
+                                _KW_INDEX.remove(_id)
+                    except Exception:
+                        pass
             except (VectorDBError, NotImplementedError, ValueError):
                 deleted = 0
         elif req.metadata_filter is not None:
@@ -974,6 +1268,12 @@ def index_drop() -> IndexOpResponse:
         })
     except VectorDBError:
         pass
+    # Best-effort: clear local keyword index after drop request
+    if _KW_INDEX_ENABLED:
+        try:
+            _KW_INDEX.clear()
+        except Exception:
+            pass
     elapsed_ms = int((time.time() - start) * 1000)
     resp = IndexOpResponse(
         code=0,
@@ -1014,6 +1314,12 @@ async def index_drop_async() -> IndexOpResponse:
         })
     except VectorDBError:
         pass
+    # Best-effort: clear local keyword index after drop request
+    if _KW_INDEX_ENABLED:
+        try:
+            _KW_INDEX.clear()
+        except Exception:
+            pass
     elapsed_ms = int((time.time() - start) * 1000)
     resp = IndexOpResponse(
         code=0,

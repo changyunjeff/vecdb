@@ -1,14 +1,14 @@
 from __future__ import annotations
 
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple, Set, Deque
 
 import hashlib
 import json
 import threading
 import time
-from collections import OrderedDict
+from collections import OrderedDict, deque
 
-from .metrics import increment_counter
+from .metrics import increment_counter, observe_histogram
 
 
 class Scorer:
@@ -35,6 +35,7 @@ class Scorer:
         candidates: List[Tuple[str, float, Optional[str], Dict]],
         *,
         keyword: Optional[str] = None,
+        kw_index: Optional["KeywordIndex"] = None,
     ) -> List[Tuple[str, float, Dict, Optional[str]]]:
         """Rerank hybrid candidates using a simple weighted blend.
 
@@ -60,7 +61,15 @@ class Scorer:
         if not candidates:
             return []
 
-        kw_scores_raw = _bm25_scores_from_candidates(candidates, keyword)
+        # Prefer global KeywordIndex when provided; restrict scores to candidate ids.
+        if kw_index is not None and isinstance(keyword, str) and keyword.strip():
+            try:
+                scores_map = kw_index.score(keyword)
+            except Exception:
+                scores_map = {}
+            kw_scores_raw = [float(scores_map.get(candidates[i][0], 0.0)) for i in range(len(candidates))]
+        else:
+            kw_scores_raw = _bm25_scores_from_candidates(candidates, keyword)
 
         # Normalize keyword scores to [0,1]
         max_kw = max(kw_scores_raw) if kw_scores_raw else 0.0
@@ -179,6 +188,202 @@ def _tokenize(text: str) -> List[str]:
     return [t for t in text.lower().split() if t]
 
 
+class KeywordIndex:
+    """In-memory inverted index with BM25 scoring.
+
+    This minimal implementation supports:
+    - add(doc_id, text): index or replace a document's tokens
+    - remove(doc_id): remove a document from the index
+    - score(query_text): compute BM25 scores for all documents
+
+    Notes
+    -----
+    - Tokenization uses the module-level `_tokenize` (lowercase, whitespace).
+    - Adding a document with an existing id replaces the previous content.
+    - Empty/None text is treated as removal (no tokens indexed).
+    """
+
+    def __init__(
+        self,
+        *,
+        k1: float = 1.2,
+        b: float = 0.75,
+        stopwords: Optional[Set[str]] = None,
+        max_docs: Optional[int] = None,
+    ) -> None:
+        self._k1 = float(k1)
+        self._b = float(b)
+        # 停用词（小写）
+        self._stopwords: Optional[Set[str]] = (
+            {s.lower() for s in stopwords} if stopwords else None
+        )
+        # 容量上限（按文档数），None 表示无限
+        self._max_docs: Optional[int] = int(max_docs) if max_docs is not None else None
+        # 插入顺序队列，用于 FIFO 逐出
+        self._order: Deque[str] = deque()
+        # doc_id -> tokens list
+        self._docs: Dict[str, List[str]] = {}
+        # term -> {doc_id: term_frequency}
+        self._postings: Dict[str, Dict[str, int]] = {}
+
+    def add(self, doc_id: str, text: Optional[str]) -> None:
+        """Add or replace a document by id.
+
+        Parameters
+        ----------
+        doc_id : str
+            Unique document identifier.
+        text : Optional[str]
+            Document content; None/empty removes any existing content.
+        """
+        if not isinstance(doc_id, str) or not doc_id:
+            return
+        if text is None or not str(text).strip():
+            self.remove(doc_id)
+            return
+
+        tokens = _tokenize(str(text))
+        if self._stopwords:
+            tokens = [t for t in tokens if t not in self._stopwords]
+        # Remove previous state first (replace semantics)
+        if doc_id in self._docs:
+            self.remove(doc_id)
+
+        # 容量控制：超限时逐出最早插入的文档
+        if self._max_docs is not None:
+            while len(self._docs) >= self._max_docs:
+                if not self._order:
+                    break
+                victim = self._order.popleft()
+                if victim and victim in self._docs:
+                    self.remove(victim)
+                    increment_counter("keyword_index_evictions_total", 1.0)
+
+        self._docs[doc_id] = tokens
+        self._order.append(doc_id)
+        if not tokens:
+            return
+        # Update postings with term frequencies
+        from collections import Counter
+
+        tf = Counter(tokens)
+        for term, count in tf.items():
+            bucket = self._postings.get(term)
+            if bucket is None:
+                bucket = {}
+                self._postings[term] = bucket
+            bucket[doc_id] = int(count)
+        # metrics
+        increment_counter("keyword_index_add_total", 1.0)
+        increment_counter("keyword_index_tokens_total", float(len(tokens)))
+        observe_histogram("keyword_index_tokens_per_doc", float(len(tokens)))
+
+    def remove(self, doc_id: str) -> None:
+        """Remove a document from the index (no-op if absent)."""
+        toks = self._docs.pop(doc_id, None)
+        if not toks:
+            return
+        # 从队列中移除该 doc_id（若存在）
+        try:
+            self._order.remove(doc_id)
+        except ValueError:
+            pass
+        from collections import Counter
+
+        tf = Counter(toks)
+        for term in tf.keys():
+            bucket = self._postings.get(term)
+            if not bucket:
+                continue
+            bucket.pop(doc_id, None)
+            if not bucket:
+                # prune empty posting list
+                self._postings.pop(term, None)
+        increment_counter("keyword_index_remove_total", 1.0)
+
+    def score(self, query_text: Optional[str]) -> Dict[str, float]:
+        """Compute BM25 scores for all documents against a query.
+
+        Parameters
+        ----------
+        query_text : Optional[str]
+            Query string; when None/empty, returns empty scores.
+
+        Returns
+        -------
+        Dict[str, float]
+            Mapping from doc_id to raw BM25 scores (not normalized).
+        """
+        if not (isinstance(query_text, str) and query_text.strip()):
+            return {}
+        query_terms = list({t for t in _tokenize(query_text)})
+        if self._stopwords:
+            query_terms = [t for t in query_terms if t not in self._stopwords]
+        if not query_terms:
+            return {}
+
+        # Corpus stats
+        doc_ids = list(self._docs.keys())
+        if not doc_ids:
+            return {}
+        doc_lengths = {d: len(self._docs[d]) for d in doc_ids}
+        non_empty = [l for l in doc_lengths.values() if l > 0]
+        if non_empty:
+            avgdl = sum(non_empty) / float(len(non_empty))
+        else:
+            avgdl = 1.0
+        N = sum(1 for d in doc_ids if doc_lengths[d] > 0)
+        if N == 0:
+            return {}
+
+        # IDF per term using Okapi formulation with +1 guard
+        import math
+
+        idf: Dict[str, float] = {}
+        for term in query_terms:
+            df = len(self._postings.get(term, {}))
+            idf[term] = math.log((N - df + 0.5) / (df + 0.5) + 1.0)
+
+        # Accumulate scores per document
+        scores: Dict[str, float] = {}
+        for term in query_terms:
+            posting = self._postings.get(term)
+            if not posting:
+                continue
+            idf_t = idf[term]
+            for d, tf in posting.items():
+                dl = float(doc_lengths.get(d, 0))
+                if dl <= 0:
+                    continue
+                denom = tf + self._k1 * (1.0 - self._b + self._b * (dl / avgdl))
+                add = idf_t * ((tf * (self._k1 + 1.0)) / denom)
+                scores[d] = float(scores.get(d, 0.0) + add)
+        return scores
+
+    def size(self) -> int:
+        """Return the number of indexed documents.
+
+        Returns
+        -------
+        int
+            Count of currently stored document entries (including empty-token
+            entries that were added and kept for replacement semantics).
+        """
+        return len(self._docs)
+
+    def clear(self) -> None:
+        """Remove all documents and postings from the index.
+
+        Notes
+        -----
+        - This resets internal structures: document order, doc store, and
+          term postings. Capacity and parameters remain unchanged.
+        """
+        self._order.clear()
+        self._docs.clear()
+        self._postings.clear()
+
+
 def _bm25_scores_from_candidates(
     candidates: List[Tuple[str, float, Optional[str], Dict]],
     keyword: Optional[str],
@@ -262,90 +467,6 @@ def _bm25_scores_from_candidates(
             score += idf[term] * ((tf * (k1 + 1.0)) / denom)
         scores.append(float(score))
     return scores
-    """In-memory LRU cache with TTL for ANN candidate sets.
-
-    The cache is process-local and thread-safe. It is designed for short-lived
-    caching of nearest-neighbor candidate IDs and similarity scores prior to
-    hybrid re-ranking.
-
-    Parameters
-    ----------
-    max_entries : int, default 1024
-        Maximum number of entries to keep. When capacity is exceeded, the least
-        recently used entry is evicted.
-    ttl_seconds : float, default 30.0
-        Time-to-live for each entry. Expired entries are treated as misses and
-        purged on access/mutation.
-
-    Notes
-    -----
-    - Metrics are emitted via `vecdb.metrics.increment_counter`:
-      - candidate_cache_hits_total
-      - candidate_cache_misses_total
-      - candidate_cache_evictions_total
-    """
-
-    def __init__(self, max_entries: int = 1024, ttl_seconds: float = 30.0) -> None:
-        self._max_entries = int(max_entries)
-        self._ttl_seconds = float(ttl_seconds)
-        self._lock = threading.Lock()
-        self._store: "OrderedDict[str, Tuple[float, Any]]" = OrderedDict()
-
-    def _purge_expired_unlocked(self) -> None:
-        if not self._store:
-            return
-        now = time.monotonic()
-        expired_keys: List[str] = []
-        for k, (exp_ts, _value) in self._store.items():
-            if exp_ts <= now:
-                expired_keys.append(k)
-        for k in expired_keys:
-            self._store.pop(k, None)
-
-    def get(self, key: str) -> Optional[Any]:
-        """Return cached value if present and not expired; otherwise None."""
-        if not key:
-            return None
-        with self._lock:
-            self._purge_expired_unlocked()
-            item = self._store.get(key)
-            if item is None:
-                increment_counter("candidate_cache_misses_total", 1.0)
-                return None
-            exp_ts, value = item
-            if exp_ts <= time.monotonic():
-                # expire on access
-                self._store.pop(key, None)
-                increment_counter("candidate_cache_misses_total", 1.0)
-                return None
-            # mark as recently used
-            self._store.move_to_end(key, last=True)
-            increment_counter("candidate_cache_hits_total", 1.0)
-            return value
-
-    def set(self, key: str, value: Any) -> None:
-        """Insert or update a cache entry, enforcing LRU capacity and TTL."""
-        if not key:
-            return
-        exp_ts = time.monotonic() + self._ttl_seconds
-        with self._lock:
-            self._purge_expired_unlocked()
-            self._store[key] = (exp_ts, value)
-            self._store.move_to_end(key, last=True)
-            while len(self._store) > self._max_entries:
-                self._store.popitem(last=False)
-                increment_counter("candidate_cache_evictions_total", 1.0)
-
-    def clear(self) -> None:
-        """Remove all entries from the cache."""
-        with self._lock:
-            self._store.clear()
-
-    def size(self) -> int:
-        """Return the current number of entries (including not-yet-purged)."""
-        with self._lock:
-            self._purge_expired_unlocked()
-            return len(self._store)
 
 
 def make_query_key(
@@ -403,6 +524,6 @@ def make_query_key(
     return hasher.hexdigest()
 
 
-__all__ = ["Scorer", "CandidateCache", "make_query_key"]
+__all__ = ["Scorer", "CandidateCache", "KeywordIndex", "make_query_key"]
 
 

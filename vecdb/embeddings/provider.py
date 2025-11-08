@@ -23,8 +23,10 @@ class TextEmbedder:
             raise ConfigError("sentence-transformers is required for text embeddings.") from exc
         self._normalize = bool(normalize)
         self._batch_size = int(batch_size)
+        # Resolve device: "auto" → prefer MPS, then CUDA, else CPU. Accept explicit strings as-is.
+        resolved_device = _resolve_device(device)
         # Lazy to speed import; constructing once here is fine for service scope
-        self._model = SentenceTransformer(model_name, device=device)
+        self._model = SentenceTransformer(model_name, device=resolved_device)
 
     def embed(self, texts: List[str]) -> List[List[float]]:
         if not isinstance(texts, list) or not all(isinstance(t, str) for t in texts):
@@ -146,4 +148,35 @@ __all__ = [
     "EmbeddingProvider",
     "create_embedding_provider",
 ]
+
+
+def _resolve_device(device: str) -> str:
+    """Normalize device string for torch/SentenceTransformer.
+
+    Parameters
+    ----------
+    device: str
+        Requested device string. "auto" resolves to an available device.
+
+    Returns
+    -------
+    str
+        A valid device identifier understood by torch (e.g., "cpu", "cuda", "mps").
+    """
+    value = (device or "auto").strip().lower()
+    if value != "auto":
+        return device
+    # Auto-detect order: MPS (Apple), CUDA, fallback CPU
+    try:
+        import torch  # type: ignore
+
+        has_mps = bool(getattr(torch.backends, "mps", None)) and bool(torch.backends.mps.is_available())
+        if has_mps:
+            return "mps"
+        if torch.cuda.is_available():
+            return "cuda"
+    except Exception:
+        # If torch probing fails, use CPU
+        return "cpu"
+    return "cpu"
 

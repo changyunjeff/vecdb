@@ -11,6 +11,7 @@ from ..interfaces import (
     UpsertResult,
     Stats,
 )
+from ..utils import get_logger
 
 
 class BaseAdapter:
@@ -24,6 +25,42 @@ class BaseAdapter:
     def __init__(self, config: VectorDBConfig) -> None:
         self._config = config
         self._validate_basic_config()
+
+    # ---- Capability flags --------------------------------------------------
+    def supports_text_search(self) -> bool:
+        """Return whether the adapter natively supports text-only search.
+
+        Notes
+        -----
+        - Default returns False. Adapters may override when the backend
+          implements near-text or keyword text search without requiring
+          client-side embeddings.
+        - Service layer may use this to prefer server-side text search paths
+          when available.
+
+        Returns
+        -------
+        bool
+            True if native text search is supported; otherwise False.
+        """
+        return False
+
+    def supports_server_embedding(self) -> bool:
+        """Return whether the adapter/back-end performs server-side embeddings.
+
+        Notes
+        -----
+        - Default returns False. Adapters may override when the backend is
+          configured with server vectorizers (e.g., Weaviate with modules).
+        - Service layer may use this to decide whether to generate vectors
+          client-side or rely on the backend during write/search.
+
+        Returns
+        -------
+        bool
+            True if server-side embedding is supported; otherwise False.
+        """
+        return False
 
     # ---- Validation hooks -------------------------------------------------
     def _validate_basic_config(self) -> None:
@@ -135,6 +172,8 @@ class BaseAdapter:
         """
         from time import time
 
+        logger = get_logger(__name__)
+
         start = time()
         # Minimal, backend-agnostic stats
         result = Stats(
@@ -143,6 +182,20 @@ class BaseAdapter:
             elapsed_ms=int((time() - start) * 1000),
             provider=str(self._config.provider),
         )
+        try:
+            logger.info(
+                "stats",
+                extra={
+                    "event": "stats",
+                    "provider": str(self._config.provider),
+                    "index": getattr(self._config, "index_name", None),
+                    "elapsed_ms": result.elapsed_ms,
+                    "vectors": result.vectors,
+                },
+            )
+        except Exception:
+            # Logging must never break the path
+            pass
         return result
 
     def close(self) -> None:

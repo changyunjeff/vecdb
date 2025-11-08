@@ -210,6 +210,24 @@ class PineconeAdapter(BaseAdapter):
             if vec is not None:
                 item["values"] = vec
             md = dict(r.metadata or {})
+            # Respect metadata nesting policy (flatten when disallowed to fit Pinecone constraints)
+            try:
+                allow_nested = bool((getattr(self._config, "extras", {}) or {}).get("metadata", {}).get("allow_nested", False))
+            except Exception:
+                allow_nested = False
+            if md and not allow_nested:
+                try:
+                    from .. import utils as _utils
+
+                    md = _utils.flatten_metadata(md)
+                except Exception:
+                    # Best-effort: keep original metadata on flattening failure
+                    md = dict(md)
+            if r.version is not None:
+                try:
+                    md.setdefault("vector_version", int(r.version))
+                except Exception:
+                    md["vector_version"] = r.version
             if r.text is not None:
                 md.setdefault("text", r.text)
             if md:
@@ -252,15 +270,49 @@ class PineconeAdapter(BaseAdapter):
                     f"embedding dimension {len(embeds[0])} != expected {expected}"
                 )
             metas = metadata if metadata is not None else [{} for _ in ids]
+            try:
+                allow_nested = bool((getattr(self._config, "extras", {}) or {}).get("metadata", {}).get("allow_nested", False))
+            except Exception:
+                allow_nested = False
+            if version is not None:
+                for m in metas:
+                    try:
+                        m.setdefault("vector_version", int(version))
+                    except Exception:
+                        m["vector_version"] = version
             for i, t, vec in zip(ids, texts, embeds):
                 md = dict(metas.pop(0) if metas else {})
+                if md and not allow_nested:
+                    try:
+                        from .. import utils as _utils
+
+                        md = _utils.flatten_metadata(md)
+                    except Exception:
+                        md = dict(md)
                 md.setdefault("text", t)
                 vectors.append({"id": i, "values": list(vec), "metadata": md})
         else:
             # No embedding configured: store metadata+text only (search will not work without vectors)
             metas = metadata if metadata is not None else [{} for _ in ids]
+            try:
+                allow_nested = bool((getattr(self._config, "extras", {}) or {}).get("metadata", {}).get("allow_nested", False))
+            except Exception:
+                allow_nested = False
+            if version is not None:
+                for m in metas:
+                    try:
+                        m.setdefault("vector_version", int(version))
+                    except Exception:
+                        m["vector_version"] = version
             for i, t in zip(ids, texts):
                 md = dict(metas.pop(0) if metas else {})
+                if md and not allow_nested:
+                    try:
+                        from .. import utils as _utils
+
+                        md = _utils.flatten_metadata(md)
+                    except Exception:
+                        md = dict(md)
                 md.setdefault("text", t)
                 vectors.append({"id": i, "metadata": md})
         from time import time

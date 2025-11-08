@@ -146,7 +146,13 @@ class ChromaAdapter(BaseAdapter):
                 embeddings_from_records.append(list(r.vector))
             else:
                 embeddings_from_records.append(None)
-            metadatas.append(r.metadata or {})
+            md: Dict[str, Any] = dict(r.metadata or {})
+            if r.version is not None:
+                try:
+                    md.setdefault("vector_version", int(r.version))
+                except Exception:
+                    md["vector_version"] = r.version
+            metadatas.append(md)
 
         # Attempt auto-embedding for records that have text but no vector when provider is configured
         provider = create_embedding_provider(self._config)
@@ -218,6 +224,15 @@ class ChromaAdapter(BaseAdapter):
         except Exception:
             # Do not fail hard on chunking errors; fall back to original
             pass
+        # Inject vector_version into metadata when provided
+        if version is not None:
+            metas = metadata if metadata is not None else [{} for _ in ids]
+            for m in metas:
+                try:
+                    m.setdefault("vector_version", int(version))
+                except Exception:
+                    m["vector_version"] = version
+            metadata = metas
         col = self._ensure_collection()
         from time import time
         import inspect

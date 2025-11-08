@@ -1,0 +1,105 @@
+## VectorBD example configuration (YAML)
+## 优先级：ENV > YAML/JSON > 默认值
+## 选择一种 provider 使用（chroma / pinecone / weaviate），其余保持为示例即可。
+
+# 基本配置
+provider: weaviate         # chroma | pinecone | weaviate
+# index_name 命名（尤其是 Pinecone）：仅允许小写字母/数字/连字符，且首尾必须为字母或数字
+# 例如：有效 demo-index；无效 demo_index / -demo- / DEMO
+index_name: demo-index
+dimension: 384             # 可选；若上游提供 embedding，建议与模型维度一致
+metric: cosine             # cosine | dot | euclidean
+
+# 通用超时/重试（服务层会使用）
+timeout_ms: 10000
+retries: 2
+
+# 检索参数（服务层用于候选集与混合重排；ENV 优先）
+search:
+  candidate_k: 200         # ENV: VECDB_SEARCH_CANDIDATE_K
+  alpha: 0.7               # ENV: VECDB_SEARCH_ALPHA（向量相似度权重）
+  beta: 0.3                # ENV: VECDB_SEARCH_BETA（关键词/BM25 权重）
+  gamma: 0.0               # ENV: VECDB_SEARCH_GAMMA（预留项）
+
+# 嵌入提供者（可选，文本检索/服务侧自动嵌入用）
+embedding:
+  provider: sentence-transformers
+  model_name: sentence-transformers/all-MiniLM-L6-v2
+  device: auto
+  batch_size: 64
+  normalize: true
+  dimension: 384
+
+# 退避重试配置（可选；当前仅占位）
+retry_config:
+  retries: 2
+  backoff_factor: 0.5
+  jitter: 0.0
+
+# TTL 清理策略（适配器按字段删除 <= 当前时间的对象）
+ttl:
+  enabled: false
+  field: expire_at_ts
+
+# 顶层鉴权/命名空间（部分 provider 使用）
+# 对 Pinecone：api_key 与 namespace 生效；environment 为可选说明
+api_key: null              # 也可使用 ENV: PINECONE_API_KEY / WEAVIATE_API_KEY
+environment: null          # Pinecone 可选：例如 "us-east-1-aws"
+namespace: null            # Pinecone 可选：用于分区
+
+# Provider 专属扩展（按 provider 选择性填写）
+extras:
+  chroma:
+    # 任选其一：
+    # 1) 内置持久化客户端（无服务端）：
+    persist_path: ./chroma-data
+    # 2) 远程 HTTP 服务端（有 host/port/ssl）：
+    # host: 127.0.0.1
+    # port: 8000
+    # ssl: false
+    # 自定义集合名（缺省用 index_name）
+    collection: demo_collection
+
+  pinecone:
+    # 适配器主要读取顶层 api_key/namespace
+    # 这里保留占位，便于后续扩展（无需必填）
+    # 例如：project_id/index_spec 等
+    # Serverless 区域与云厂商（用于索引创建）
+    cloud: aws           # 可选值：aws | gcp | azure
+    region: us-east-1    # 例如：us-east-1
+    # 可选：服务端嵌入配置（使用 create_index_for_model 自动推断维度）
+    # 使用该配置时，建议关闭顶层 embedding，避免“双重嵌入”
+    # embed:
+    #   model: llama-text-embed-v2
+    #   field_map:
+    #     text: chunk_text
+
+  weaviate:
+    # 启用真实后端所需的主机地址（未提供时保持占位、不触发网络访问）
+    host: http://localhost:8080
+    # 类名（缺省为 index_name）；向量通常作为外部向量写入（vectorizer: none）
+    class_name: Doc
+
+chunking:
+  enabled: true                 # 开启分块
+  chunk_size_tokens: 256        # 建议 200~400，受模型 max_seq_len 约束
+  overlap_tokens: 32            # 若与 overlap_ratio 同时提供，则本字段优先
+  overlap_ratio: 0.15           # 建议 0.10~0.20，用于计算 overlap 的比例
+  prefer_sentence_boundary: true # 优先句/段边界切分，必要时回退硬切
+  tokenizer: auto               # auto|sbert|jieba|whitespace（与 E.3 一致）
+  max_doc_tokens: 16000         # 文档级上限，超限时分段再分块
+
+## 使用提示
+## - 服务默认读取 examples/config.yaml；可通过 ENV VECDB_CONFIG 指向本文件
+## - 真实检索需设置 ENV VECDB_USE_REAL_SEARCH=1
+## - quickstart 关键步骤将输出结构化日志（前缀 [quickstart]），包含 config/client/embedding/search/ttl/stats
+##   便于定位“命中为 0”的原因（是否生成查询向量、是否启用 embedding、candidate_k/alpha/beta 等）
+## - Weaviate 启用需提供 extras.weaviate.host 或 ENV WEAVIATE_HOST
+## - 关键词索引可设置：
+##    VECDB_KEYWORD_INDEX=1
+##    VECDB_KW_STOPWORDS="a,an,the,的,了"
+##    VECDB_KW_MAX_DOCS=20000
+##    VECDB_KW_K1=1.2
+##    VECDB_KW_B=0.75
+
+
